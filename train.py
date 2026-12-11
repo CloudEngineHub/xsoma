@@ -2,7 +2,7 @@
 
     python train.py --log_dir runs/xsoma            # 15 minutes of training (--minutes), then every checkpoint is evaluated
     python train.py --layout AL --log_dir runs/x4   # 2 or more GPUs: GPU 0 collects, the others update the policy (xsoma/multi_gpu.py)
-    python train.py --form best1 --log_dir runs/b1   # the fastest measured form on one GPU (best3, best4: three and four GPUs, see FORMS)
+    python train.py --form best1 --log_dir runs/b1   # the fastest measured form on one GPU (best2, best3, best4: two, three and four GPUs, see FORMS)
 
 Every option of xsoma/train.py's Config is a flag (--name value); the defaults are the published H100 configuration.
 Checkpoints, log.jsonl, config.json and eval.jsonl go to --log_dir.
@@ -30,22 +30,35 @@ _NET = "--pi_batch 512 --pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms -
 # --lib_start 1 (TRACK XSLAYOUT): one small matrix product per card at the process start, so the first program inside the clock
 # does not pay the library start-up (about 1.4 s per card before the build, the compilation and the clock).
 _LONG = "--pi_lr_end 0.3 --pi_decay_at 300 --pi_decay_len 300 --stagger 1 --lib_start 1"
-_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET  # the multi-card forms (recipe lo2)
-          + " --log_every 25 --pi_lr 0.009203 --pi_mom 0.7 --pi_ema 0.9 --pi_clip 1.698 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
-          "--wm_b2 0.99 --wm_gate 4.0 --wm_lr 0.005677 --wm_lr_end 0.2 --wm_decay_at 100 --wm_decay_len 240 --wm_only_iters 7 "
-          "--action_noise 0.2702 --det_share 0.5 --cmd_fresh 0.4011 --warmup_steps 32 --wm_eval 0 --pi_lr_warm 4 "
-          "--awl_persist 1 --flat 1 --imag_unroll 48 --awl_pipe 1 --pi_sym 1 --prime 20 --mm_bf16 all --wm_defer 1 " + _LONG)
+# _LO2: the recipe of the multi-card forms (lo2 of the sweep engine with the late model rate of the fast fits).
+_LO2 = ("--log_every 25 --pi_lr 0.009203 --pi_mom 0.7 --pi_ema 0.9 --pi_clip 1.698 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
+        "--wm_b2 0.99 --wm_gate 4.0 --wm_lr 0.005677 --wm_lr_end 0.2 --wm_decay_at 100 --wm_decay_len 240 --wm_only_iters 7 "
+        "--action_noise 0.2702 --det_share 0.5 --cmd_fresh 0.4011 --warmup_steps 32 --wm_eval 0")
+_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET + " " + _LO2  # three and four cards
+          + " --pi_lr_warm 4 --awl_persist 1 --flat 1 --imag_unroll 48 --awl_pipe 1 --pi_sym 1 --prime 20 --mm_bf16 all --wm_defer 1 " + _LONG)
+# best2 = two cards (layout AL: the first card collects and fits the model, the second card updates the policy once per iteration
+# and hands it back. The recipe of best3 with a longer ramp and a later fall of the policy rate, the mirror-tied policy, the fits
+# in bf16 with deferred gradients).
+_TWO = ("--layout AL --pi_updates 1 --fast 1 --ring 1 --kin 5 --lnk 1 --warm_learn 1 " + _NET + " " + _LO2
+        + " --pi_lr_warm 7 --pi_sym 1 --mm_bf16 all --wm_defer 1 --pi_lr_end 0.3 --pi_decay_at 600 --pi_decay_len 600 --stagger 1")
+# AN OPTION, NOT IN ANY FORM WORD (the form words keep the published reward mix): --track_dense 0.3 on top of a word adds the dense
+# tracking term of TRACK NN, a pseudo-Huber penalty on the velocity error in the IMAGINED reward that pulls a policy that does not walk
+# yet towards the command. Its weight fades to zero with the penalty curriculum, so the long run is trained on the published reward.
 FORMS = {
     "best1": ("XS_LNK_RB=1", "--layout 1GPU --fast 1 --ring 1 --flat 1 --kin 5 --lnk 1 --imag_unroll 48 " + _NET + " " + _E1
               + " --wm_decay_at 100 --wm_decay_len 50 --mm_bf16 all --prime 20 --wm_defer 1 --warmup_steps 16 " + _LONG
               + " --pi_sym 1 --pi_sym_until 400 --pi_mom 0.9 --action_noise 0.2702 --cmd_fresh 0.4011"),
-    "best3": ("", "--layout AWL --learners 1 " + _MULTI),
+    "best2": ("", _TWO),
+    # best3 starts with 8 warm-up collections in place of the 32 of the recipe (TRACK XSLAYOUT): a model fit needs wm_window + 1 = 9 steps
+    # in the buffer, so 8 are the shortest start whose first fit is real. The 24 more cost 0.065 s and fill the 50-step buffer with the
+    # untrained policy. best4 and best3r keep 32: the short start buys nothing there (measured).
+    "best3": ("", "--layout AWL --learners 1 " + _MULTI + " --warmup_steps 8"),
     "best4": ("", "--layout AWL --learners 2 --pi_mean 1 " + _MULTI),
 }
 # best3r = best3 on the README clock (only the compilation runs before the clock, as in the published code): no library start-up
 # and no program priming before the clock, and the learner card and the world-model card make the first calls of their programs
 # beside the actor's warm-up collection (--first_calls parc, TRACK XSLAYOUT).
-FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
+FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
 
 
 def form(argv):

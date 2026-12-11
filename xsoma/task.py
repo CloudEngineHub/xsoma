@@ -224,6 +224,18 @@ def reward(terms, cfg: RewardCfg, penalty_scale):
     return sum(weighted(terms, cfg, penalty_scale).values())
 
 
+def dense_tracking(v_b, w_b, cmd, gain, w_lin, w_ang, scale, cur):
+    """--track_dense: a pseudo-Huber tracking penalty, added to the IMAGINED reward only (never to the evaluator or the logs).
+    The task's tracking terms exp(-e^2 / 0.25) are flat for a large velocity error e, so a policy that does not walk yet gets
+    no pull towards the command. sqrt(1 + e^2 / 0.25) - 1 keeps a slope there (same scale and weights as the Gaussian terms).
+    It is a start aid: its weight falls with the penalty curriculum, from `gain` at the curriculum's first scale to zero at its
+    full scale, so the long run is trained on the published reward alone (same end level, no unbounded term late)."""
+    gain = gain * (cur.max - scale) / (cur.max - cur.initial)
+    rho = lambda e2: jnp.sqrt(1.0 + e2 / 0.25) - 1.0  # noqa: E731
+    e_lin, e_ang = jnp.sum(jnp.square(cmd[:, :2] - v_b[:, :2]), -1), jnp.square(cmd[:, 2] - w_b[:, 2])
+    return -gain * DT * (w_lin * rho(e_lin) + w_ang * rho(e_ang))
+
+
 # ------------------------------------------------------------------ curriculum (spec 10)
 @dataclasses.dataclass(frozen=True)
 class CurriculumCfg:

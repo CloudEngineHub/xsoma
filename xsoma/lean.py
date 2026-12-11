@@ -351,6 +351,9 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
         x_in = jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD], xi), -1)
         y, _ = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, lnk=lk, frozen=lk)
         S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
+        if c.track_dense:
+            r = r + task.dense_tracking(F1[:, FV : FV + 3], F1[:, FW : FW + 3], cx[:, CC : CC + 3], c.track_dense,
+                                        ln.rcfg["tracking_lin_vel"], ln.rcfg["tracking_ang_vel"], scale, xs.sim.curriculum_cfg)  # fmt: skip
         return (S1, F1, a), (r, d, ins)
 
     init = (pack_state(S0), ln.features(S0, heights)[0], start["a_last"])

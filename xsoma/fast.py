@@ -220,6 +220,9 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
         S1 = nets.wm_integrate(S, y * out_std + out_mean, task.DT)
         v1 = view_state(xs.sim, S1, heights)
         r = task.reward(task.reward_terms(v1.robot, v1.foot_h, a, a_last, cmd, phase), rcfg, scale)
+        if c.track_dense:
+            r = r + task.dense_tracking(jnp.einsum("nji,nj->ni", v1.robot.R, v1.robot.v), v1.robot.w, cmd, c.track_dense,
+                                        rcfg.tracking_lin_vel, rcfg.tracking_ang_vel, scale, xs.sim.curriculum_cfg)  # fmt: skip
         d = xs.termination(v1.clearance)
         return (S1, v1, a), (r, d, ins)
 

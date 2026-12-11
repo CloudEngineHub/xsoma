@@ -405,7 +405,7 @@ def fence(devs, sizes, n=6):
     return live
 
 
-def run_awl(cfg, t_launch):
+def run_awl(cfg, t_launch, lib_start_s=0.0):
     """Train with layout AWL for `minutes`: train.main's log, checkpoints and final evaluation, on L + 2 GPUs."""
     devs = jax.devices()
     ld = [int(x) for x in str(getattr(cfg, "awl_ldevs", "")).split(",") if x.strip() != ""]
@@ -610,7 +610,7 @@ def run_awl(cfg, t_launch):
         print(f"[xsoma-host] --prime {cfg.prime}: {time.time() - t_p:.2f} s of first calls before the training clock", flush=True)
     if persist and not parallel:  # free holes for the small buffers of a round (see fence): the results' table of the learners' program, the message
         guards = fence(devL, (256, 512, 1024, 4 * int(np.prod(starts_L.shape)) // L, 4 * int(np.prod(rep_L.shape))))  # noqa: F841
-    pre_s = clock() - t_pre
+    pre_s = lib_start_s + clock() - t_pre
     print(f"[xsoma-clock] pre_runtime_s={pre_s:.3f} before the training clock (warm_learn={cfg.warm_learn} prime={cfg.prime} persist={int(persist)} pipe={int(pipe)})", flush=True)
     stop, errors = threading.Event(), []
     first_ready = threading.Event()  # `--first_calls parc`: the learners' first calls are over (the copier holds the first message until then)
@@ -863,7 +863,7 @@ def run_awl(cfg, t_launch):
             train_s = time.time() - t0
             it, env_steps = int(it), float(env_steps)
             rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": nonfin,
-                   "pi_updates_done": n_learn * U, "pre_runtime_s": pre_s, **stats}  # fmt: skip
+                   "pi_updates_done": n_learn * U, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s, **stats}  # fmt: skip
             logf.write(json.dumps(rec) + "\n")
             print(f"it {it} | {train_s / 60:.2f} min | {env_steps / 1e6:.1f}M steps | len {stats['ep_len']:.0f} lin {stats['rew_tracking_lin_vel']:.3f} "
                   f"ang {stats['rew_tracking_ang_vel']:.3f} r {stats['reward']:.4f} s {stats['scale']:.3f} | wm {stats['wm']:.4f} e8 {stats['wm8']:.4f} | "
@@ -874,7 +874,7 @@ def run_awl(cfg, t_launch):
                   flush=True)  # fmt: skip
             prev_s, prev_env = train_s, env_steps
             if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
-                ck = (os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps})
+                ck = (os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s})
                 if vec is not None:  # the newest finished round, written beside the main thread
                     writers.append(threading.Thread(target=guard(lambda v=vec, ck=ck: save_ckpt(ck[0], host_tree(v[n_pi : 2 * n_pi]), host_tree(v[:n_pi]), ck[1]))))
                     writers[-1].start()
@@ -912,10 +912,10 @@ def run_awl(cfg, t_launch):
 
 
 # ---------------------------------------------------------------- training
-def run(cfg, t_launch):
+def run(cfg, t_launch, lib_start_s=0.0):
     """Train with layout AL for `minutes`: train.main's loop, log, checkpoints and final evaluation, on L + 1 GPUs."""
     if cfg.layout == "AWL":
-        return run_awl(cfg, t_launch)
+        return run_awl(cfg, t_launch, lib_start_s)
     devs = jax.devices()
     L = cfg.learners or len(devs) - 1
     assert cfg.layout == "AL", f"unknown layout {cfg.layout!r} (1GPU | AL | AWL)"
@@ -967,6 +967,7 @@ def run(cfg, t_launch):
     if int(os.environ.get("XS_ROLE_PROF", "0")):  # the role profile instead of training
         return role_profile(cfg, progs, cA, cL, heights, starts_L.shape, shard_s, rep_s, devA, devL, int(os.environ["XS_ROLE_PROF"]))
 
+    t_pre = time.perf_counter()
     t_warm = warm_learners(cfg, progs["learn"], cL, starts_L, rep_L, heights, shard_s, rep_s)
     if cfg.warm_learn:
         print(f"[xsoma-host] --warm_learn 1: the first call of the learners' program took {t_warm:.2f} s before the training clock", flush=True)
@@ -1021,6 +1022,7 @@ def run(cfg, t_launch):
     gc.collect()
     gc.freeze()  # Python's generation-2 collections would otherwise stall the host
     logf = open(os.path.join(cfg.log_dir, "log.jsonl"), "a", buffering=1)
+    pre_s = lib_start_s + time.perf_counter() - t_pre
     t0 = time.time()  # the training clock: compilation is over, the warm-up counts
     thread = threading.Thread(target=actor, args=(cA,), daemon=True)
     thread.start()
@@ -1079,7 +1081,7 @@ def run(cfg, t_launch):
         prev_s, prev_env = train_s, env_steps
         if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
             save_ckpt(os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), cL["avg"], cL["pi"],
-                      {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps})  # fmt: skip
+                      {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s})  # fmt: skip
             last_ckpt, n_ckpt = train_s, n_ckpt + 1
         host_log.append((clock() - m2,))
         if train_s >= 60 * cfg.minutes:

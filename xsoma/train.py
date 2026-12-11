@@ -101,6 +101,8 @@ class Config:
     pi_gn_gate: float = 10.0  # skip an update whose gradient norm exceeds pi_gn_gate x the running average
     pi_ema: float = 0.995  # the evaluated policy is an exponential moving average of the trained one; REC: 0.95 (the
     #                        average of a fast-moving policy lags it: 0.995 spans 100 iterations, 0.95 spans 10)
+    track_dense: float = 0.0  # ALGO: start weight of task.dense_tracking in the IMAGINED reward (the actor's loss only), it falls to
+    #                           zero with the penalty curriculum; form best1: 0.3
     gamma: float = 0.99  # discount of the imagined return
     action_noise: float = 0.3  # std of the collected actions' Gaussian exploration noise
     det_share: float = 0.5  # share of envs that collect without noise, spread over the terrain; when every collected action is
@@ -579,6 +581,9 @@ class XSoma:
             S1 = nets.wm_step(wm, wm_b, S, v.height, v.soles, target_q(tgt), xi, task.DT, out_bf16=bf16)
             v1 = self.sim.view_state(S1, heights)
             r = task.reward(task.reward_terms(v1.robot, v1.foot_h, a, a_last, cmd, phase), rcfg, scale)
+            if c.track_dense:
+                r = r + task.dense_tracking(jnp.einsum("nji,nj->ni", v1.robot.R, v1.robot.v), v1.robot.w, cmd, c.track_dense,
+                                            rcfg.tracking_lin_vel, rcfg.tracking_ang_vel, scale, self.sim.curriculum_cfg)  # fmt: skip
             d = self.termination(v1.clearance)
             t1 = t + 1
             phase1 = task.gait_phase(t1, freq, offset, cmd)
@@ -766,8 +771,19 @@ def lib_start():
     program took 2.62 s, every other first call 0.06 s or less). No training program runs here and no training data is read."""
     t = time.time()
     f = jax.jit(lambda a: (a @ a, a.astype(jnp.bfloat16) @ a.astype(jnp.bfloat16)))
-    jax.block_until_ready([f(jax.device_put(np.eye(64, dtype=np.float32), d)) for d in jax.devices()])
-    print(f"[xsoma-clock] library start-up: one 64 x 64 product per card (fp32 and bf16) at the process start, {time.time() - t:.2f} s", flush=True)
+    devs = jax.devices()
+    jax.block_until_ready([f(jax.device_put(np.eye(64, dtype=np.float32), d)) for d in devs])
+    # The first copy from a card to the host also has a start-up cost (60 to 70 ms on an L40S, and the copies of the other
+    # threads wait for it). Without this step the layouts with several cards pay it inside the clock, once per card: at the
+    # first policy that goes to the host and at the first log line. One 4 MB copy per card to the host and to every other card.
+    for d in devs:
+        x = jax.device_put(np.zeros(1 << 20, np.float32), d)
+        np.asarray(x)
+        jax.block_until_ready([jax.device_put(x, e) for e in devs if e != d])
+    elapsed = time.time() - t
+    print(f"[xsoma-clock] library start-up: one 64 x 64 product (fp32 and bf16) and one 4 MB copy to the host and to the other cards "
+          f"per card at the process start, {elapsed:.2f} s", flush=True)
+    return elapsed
 
 
 def main(argv=None):
@@ -781,15 +797,14 @@ def main(argv=None):
         flags.append("--xla_gpu_experimental_enable_horizontal_fusion=true")
     if flags:  # XLA reads XLA_FLAGS when its backend starts, so they are set before XSoma(cfg) first uses the GPU
         os.environ["XLA_FLAGS"] = " ".join([os.environ.get("XLA_FLAGS", "")] + flags).strip()
-    if cfg.lib_start:
-        lib_start()
+    lib_start_s = lib_start() if cfg.lib_start else 0.0
     os.makedirs(os.path.join(cfg.log_dir, "ckpt"), exist_ok=True)
     with open(os.path.join(cfg.log_dir, "config.json"), "w") as f:
         json.dump(dataclasses.asdict(cfg), f, indent=1)
     if cfg.layout != "1GPU":  # several GPUs: multi_gpu.run trains, logs, saves checkpoints and evaluates in the same formats
         from .multi_gpu import run
 
-        return run(cfg, t_launch)
+        return run(cfg, t_launch, lib_start_s)
     t_build = time.time()
     xs = XSoma(cfg)
     carry = xs.init(jax.random.PRNGKey(cfg.seed))
@@ -802,6 +817,7 @@ def main(argv=None):
     gc.freeze()  # Python's generation-2 collections would otherwise stall the host loop
     logf = open(os.path.join(cfg.log_dir, "log.jsonl"), "a", buffering=1)
     pack_stats = jax.jit(lambda leaves: jnp.concatenate([jnp.ravel(x).astype(jnp.float32) for x in leaves]))
+    pre_runtime_start = time.perf_counter()
     if cfg.prime > 0:  # the first calls of every program before the clock, on a state that is dropped (see Config.prime)
         t_p, first = time.time(), {}
         c2 = carry
@@ -834,6 +850,8 @@ def main(argv=None):
         jax.block_until_ready(carry["pi"])
         print(f"[xsoma] --prime {cfg.prime}: {time.time() - t_p:.2f} s before the training clock, first calls "
               + " ".join(f"{k} {1e3 * v:.0f} ms" for k, v in first.items()), flush=True)
+    pre_s = lib_start_s + time.perf_counter() - pre_runtime_start
+    print(f"[xsoma-clock] pre_runtime_s={pre_s:.6f} prime={cfg.prime}", flush=True)
     t0 = time.time()  # the training clock: compilation is over, the warm-up counts
     for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):  # warm-up collection, rounded up to whole iterations
         carry, _ = progs["collect"](carry)
@@ -870,7 +888,7 @@ def main(argv=None):
                  **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}, **{k: float(v) for k, v in ev.items()}}  # fmt: skip
         train_s = time.time() - t0
         it, env_steps = int(carry["it"]), float(carry["env_steps"])
-        rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(carry["nonfinite"]), **stats}
+        rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(carry["nonfinite"]), "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s, **stats}
         logf.write(json.dumps(rec) + "\n")
         # The printed line: iteration, training time, env steps | len (mean length of finished episodes), lin and ang (Holosoma's
         # tracking rewards of finished episodes), r (reward per step), s (penalty scale) | wm (world-model loss), e8 (its error at
@@ -890,7 +908,7 @@ def main(argv=None):
         # a checkpoint every ckpt_minutes, and a last one when training ends
         if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
             save_ckpt(os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), carry["avg"], carry["pi"],
-                      {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps})  # fmt: skip
+                      {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s})  # fmt: skip
             last_ckpt, n_ckpt = train_s, n_ckpt + 1
         if train_s >= 60 * cfg.minutes:
             break
