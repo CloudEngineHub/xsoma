@@ -1,0 +1,403 @@
+"""The lean imagined step of XSoma (xm campaign, TRACK-XSOMA generation 3; `--fast 1 --kin 1`): the same policy update as
+fast.imagine, with the part of a step between the world model's output and the next observation (state integration, forward
+kinematics, terrain heights, reward, termination) written for few GPU kernels and few stored arrays.
+
+What changes against fast.imagine (fp32 = the same math in another fp32 rounding order):
+- state layout   exact  the carried state is one packed array S (batch, 18 + 2 J): p, R (row-major), v, w (world), q, qd, and
+                        the carried view is one packed feature array F: pelvis height, tilt (6), body-frame velocities, sole
+                        clearances, projected gravity. Observation and world-model input are slices of S, F and the step's
+                        context (linear glue, nothing stored for the backward pass).
+- tail           fp32   integration, kinematics, terrain, reward and termination are one function with a custom backward pass
+                        that recomputes it from its inputs. The scan stores the inputs (five arrays) instead of every
+                        intermediate product (MEASURED 12-09 on the fast learner: 44 stored arrays per step).
+- kinematics     fp32   homogeneous 3 x 4 transforms in two segments (bodies up to three joints below the pelvis, bodies below
+                        those). A body's transform in its segment root's frame is a constant matrix times the 27 products of
+                        (1, cos, sin) of the chain's three joints, so all of them come from one matrix product, and each
+                        segment is one product with its roots (two products instead of three per body). All collider, sole
+                        and foot points and the foot frames come from one more constant matrix product.
+- terrain        exact  one gather of the four corner heights from a packed table instead of four gathers.
+- small algebra  fp32   3-vector and 3 x 3 products as component arithmetic on (batch,) arrays (no einsum, no broadcast).
+tools/check_fast.py kin=1 compares features, loss and gradient with train.XSoma.imagine on the GPU.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from . import fast, nets, task
+
+F32 = jnp.float32
+J = task.J
+sg = jax.lax.stop_gradient
+SP, SR, SV, SW, SQ, SQD = 0, 3, 12, 15, 18, 18 + J  # offsets of p, R, v, w, q, qd in the packed state
+FH, FT, FV, FW, FS = 0, 1, 7, 10, 13  # offsets in the packed features: height, tilt, v body, w body, soles (then gravity)
+CC, CCOS, CSIN, CSW, CNQ, CNQD = 0, 3, 5, 7, 9, 9 + J  # offsets in a step's context: command, cos / sin phase, swing height, noise
+
+
+def pack_state(S):
+    p, R, v, w, q, qd = S
+    return jnp.concatenate((p, R.reshape(R.shape[:-2] + (9,)), v, w, q, qd), -1)
+
+
+def _cols(x, at, n):
+    return [x[:, at + i] for i in range(n)]
+
+
+def _yaw_cs(R):
+    """cos and sin of the heading, as rot.yaw_mat."""
+    n = jnp.sqrt(R[0][0] * R[0][0] + R[1][0] * R[1][0] + 1e-9)
+    return R[0][0] / n, R[1][0] / n
+
+
+def _rx(M, x):  # M x
+    return [M[i][0] * x[0] + M[i][1] * x[1] + M[i][2] * x[2] for i in range(3)]
+
+
+def _rtx(M, x):  # M^T x
+    return [M[0][i] * x[0] + M[1][i] * x[1] + M[2][i] * x[2] for i in range(3)]
+
+
+def _dot(a, b):
+    """Matrix product with a constant matrix in full float32 (the default matmul precision of the training is bf16)."""
+    return jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())), precision=jax.lax.Precision.HIGHEST)
+
+
+def _so3_exp(v):
+    """rot.so3_exp on components: I + a K + b K K with K K written out."""
+    x, y, z = v
+    th2 = x * x + y * y + z * z
+    th = jnp.sqrt(th2 + 1e-12)
+    small = th2 < 1e-8
+    a = jnp.where(small, 1 - th2 / 6, jnp.sin(th) / th)
+    b = jnp.where(small, 0.5 - th2 / 24, (1 - jnp.cos(th)) / (th2 + 1e-12))
+    return [[1 + b * (-(y * y) - z * z), -a * z + b * (x * y), a * y + b * (x * z)],
+            [a * z + b * (x * y), 1 + b * (-(x * x) - z * z), -a * x + b * (y * z)],
+            [-a * y + b * (x * z), a * x + b * (y * z), 1 + b * (-(x * x) - y * y)]]  # fmt: skip
+
+
+class Lean:
+    """Constants of the lean step for one simulator (kinematic levels, the point matrix) and the step's functions."""
+
+    def __init__(self, xs):
+        sim, kin = xs.sim, xs.sim.kin
+        self.term_tau, self.rcfg = xs.cfg.term_tau, dataclasses.asdict(sim.reward_cfg)
+        self.plane = sim.terrain is None
+        if not self.plane:
+            self.x0, self.hs = float(sim.x0), float(sim.hs)
+        depth = {1: 0}
+        for b in kin.order:
+            assert kin.parent[b] in depth, "every needed body hangs from the pelvis"
+            depth[b] = depth[kin.parent[b]] + 1
+        # two segments: A = the bodies up to SEG joints below the pelvis (root: the pelvis), B = the bodies below those (root:
+        # their ancestor at depth SEG). A body's transform in its root's frame is a product of at most three hinge matrices
+        # (and constant ones), so it is a constant matrix times the 27 products of (1, cos, sin) of the chain's three joints.
+        SEG = 3
+        root, path = {}, {}
+        for b in kin.order:
+            pb = kin.parent[b]
+            if depth[b] <= SEG:
+                root[b], path[b] = 1, path.get(pb, []) + [b]
+            elif depth[pb] == SEG:
+                root[b], path[b] = pb, [b]
+            else:
+                root[b], path[b] = root[pb], path[pb] + [b]
+        hinges = {b: tuple(int(kin.col[x]) for x in path[b] if kin.col[x] >= 0) for b in kin.order}
+        assert max(len(h) for h in hinges.values()) <= 3, "at most three hinges per segment chain"
+        every = sorted(set(hinges.values()))
+        chains = [h for h in every if not any(o != h and o[: len(h)] == h for o in every)]
+        bodies_a = [b for b in kin.order if depth[b] <= SEG]
+        bodies_b = sorted((b for b in kin.order if depth[b] > SEG), key=lambda b: (bodies_a.index(root[b]), b))
+        slot = {1: 0, **{b: i + 1 for i, b in enumerate(bodies_a + bodies_b)}}
+        n_all, nch = len(slot), len(chains)
+        self.n_all, self.nA, self.nch = n_all, len(bodies_a), nch
+        self.rootB = [bodies_a.index(root[b]) for b in bodies_b]
+        PA, A0, M = np.zeros((2 * J, nch * 9)), np.zeros(nch * 9), np.zeros((nch * 27, (n_all - 1) * 16))
+        for ch, h in enumerate(chains):
+            for pos in range(3):
+                A0[ch * 9 + pos * 3] = 1.0
+                if pos < len(h):
+                    PA[h[pos], ch * 9 + pos * 3 + 1] = PA[J + h[pos], ch * 9 + pos * 3 + 2] = 1.0
+        for b in bodies_a + bodies_b:
+            ch = next(i for i, h in enumerate(chains) if h[: len(hinges[b])] == hinges[b])
+            mono, hpos = {(0, 0, 0): np.eye(4)}, 0
+            for x in path[b]:
+                rot, pos = np.asarray(kin.rot[x], np.float64), np.asarray(kin.pos[x], np.float64)
+                c_, s_, o_ = np.zeros((4, 4)), np.zeros((4, 4)), np.zeros((4, 4))
+                o_[:3, 3], o_[3, 3] = pos, 1.0
+                if kin.col[x] < 0:
+                    o_[:3, :3] = rot
+                    mono = {m: mat @ o_ for m, mat in mono.items()}
+                else:  # Rodrigues: c I + (1 - c) a a^T + s K = a a^T + c (I - a a^T) + s K
+                    ax = np.asarray(kin.axis[x], np.float64)
+                    aa = np.outer(ax, ax)
+                    K = np.array([[0.0, -ax[2], ax[1]], [ax[2], 0.0, -ax[0]], [-ax[1], ax[0], 0.0]])
+                    o_[:3, :3], c_[:3, :3], s_[:3, :3] = rot @ aa, rot @ (np.eye(3) - aa), rot @ K
+                    mono = {m[:hpos] + (ch_,) + m[hpos + 1 :]: mat @ loc for m, mat in mono.items() for ch_, loc in ((0, o_), (1, c_), (2, s_))}
+                    hpos += 1
+            for m, mat in mono.items():
+                M[ch * 27 + m[0] * 9 + m[1] * 3 + m[2], (slot[b] - 1) * 16 : slot[b] * 16] = mat.reshape(16)
+        self.PA, self.A0, self.M = np.asarray(PA, np.float32), np.asarray(A0, np.float32), np.asarray(M, np.float32)
+        # outputs of the point matrix: pelvis, the two foot contact points, collider points, sole points (these get a terrain
+        # lookup), then the two ankle-roll links and the columns 0 and 1 of their rotations
+        out, cols_w = kin.out, []
+
+        def point(body, local=None):
+            e = [(slot[body], 3, 1.0)]
+            if local is not None:
+                e += [(slot[body], j, float(local[j])) for j in range(3)]
+            cols_w.append(e)
+
+        point(1), point(out[0]), point(out[1])
+        for k, f in enumerate(sim.coll_frame):
+            point(out[int(f)], sim.coll_local[k])
+        for k, f in enumerate(sim.sole_frame):
+            point(out[int(f)], sim.sole_local[k])
+        self.nc, self.ns = len(sim.coll_frame), len(sim.sole_frame)
+        self.KP = 3 + self.nc + self.ns
+        point(out[2]), point(out[3])
+        for j in (0, 1):
+            for f in (2, 3):
+                cols_w.append([(slot[out[f]], j, 1.0)])
+        W = np.zeros((n_all * 4, len(cols_w)))
+        for k, e in enumerate(cols_w):
+            for n, j, wgt in e:
+                W[n * 4 + j, k] += wgt
+        self.W = np.asarray(W, np.float32)
+        self.coll_radius, self.sole_radius = np.asarray(sim.coll_radius, np.float32), np.asarray(sim.sole_radius, np.float32)
+        self.nF = FS + self.ns + 3
+
+        def tail_fwd(S, y, a, a_last, cx, aux):
+            return self.tail_raw(S, y, a, a_last, cx, *aux), (S, y, a, a_last, cx, aux)
+
+        def tail_bwd(res, ct):
+            S, y, a, a_last, cx, aux = res
+            _, vjp = jax.vjp(lambda *z: self.tail_raw(*z, cx, *aux), S, y, a, a_last)
+            return (*vjp(ct), jnp.zeros_like(cx), jax.tree.map(jnp.zeros_like, aux))
+
+        self.tail = jax.custom_vjp(lambda S, y, a, a_last, cx, aux: self.tail_raw(S, y, a, a_last, cx, *aux))
+        self.tail.defvjp(tail_fwd, tail_bwd)
+
+    # ------------------------------------------------------------------ pieces
+    def table(self, heights):
+        """The four corner heights of every terrain cell, (nx - 1, ny - 1, 4): h00, h10, h01, h11 of terrain.height."""
+        if self.plane:
+            return None
+        h = heights
+        return jnp.stack((h[:-1, :-1], h[1:, :-1], h[:-1, 1:], h[1:, 1:]), -1)
+
+    def height(self, tab, x, y):
+        """terrain.height with one gather."""
+        if tab is None:
+            return jnp.zeros_like(x)
+        nx, ny = tab.shape[0] + 1, tab.shape[1] + 1
+        fx, fy = (x - self.x0) / self.hs, (y - self.x0) / self.hs
+        i = jnp.clip(jnp.floor(fx), 0, nx - 2).astype(jnp.int32)
+        j = jnp.clip(jnp.floor(fy), 0, ny - 2).astype(jnp.int32)
+        u, v = jnp.clip(fx - i, 0.0, 1.0), jnp.clip(fy - j, 0.0, 1.0)
+        g = tab[i, j]
+        h00, h10, h01, h11 = g[..., 0], g[..., 1], g[..., 2], g[..., 3]
+        return jnp.where(u >= v, h00 + u * (h10 - h00) + v * (h11 - h10), h00 + v * (h01 - h00) + u * (h11 - h01))
+
+    def chain(self, p, R, q):
+        """Forward kinematics and the point matrix: (batch, 3, K) world coordinates (axis 1) of the outputs listed above."""
+        trig = jnp.concatenate((jnp.cos(q), jnp.sin(q)), -1)
+        A = (_dot(trig, self.PA) + self.A0).reshape(-1, self.nch, 3, 3)  # (1, cos, sin) of every chain's three joints
+        phi = (A[:, :, 0, :, None, None] * A[:, :, 1, None, :, None] * A[:, :, 2, None, None, :]).reshape(-1, self.nch * 27)
+        Bm = _dot(phi, self.M).reshape(-1, self.n_all - 1, 4, 4)  # every body's transform in the frame of its segment root
+        T0 = jnp.stack([x for i in range(3) for x in (R[i][0], R[i][1], R[i][2], p[i])], -1).reshape(-1, 3, 1, 4)
+        TA = (T0[:, :, :, :, None] * Bm[:, None, : self.nA, :, :]).sum(-2)  # (batch, 3, n, 4): T_root B
+        Tp = jnp.concatenate([TA[:, :, i : i + 1, :] for i in self.rootB], 2)
+        TB = (Tp[:, :, :, :, None] * Bm[:, None, self.nA :, :, :]).sum(-2)
+        Tall = jnp.concatenate((T0, TA, TB), 2).reshape(-1, self.n_all * 4)
+        O = _dot(Tall, self.W)
+        return O.reshape(-1, 3, self.W.shape[1])
+
+    def view(self, p, R, v, w, q, tab):
+        """The packed features F of a state (components as lists of (batch,) arrays, q (batch, J)) and what the reward and the
+        termination read on top of it."""
+        vb, wb = _rtx(R, v), _rtx(R, w)
+        c, s = _yaw_cs(R)
+        tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], -s * R[0][0] + c * R[1][0], -s * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
+        O = self.chain(p, R, q)
+        KP, nc = self.KP, self.nc
+        hh = self.height(tab, O[:, 0, :KP], O[:, 1, :KP])
+        z = O[:, 2, :KP]
+        height = z[:, 0] - hh[:, 0]
+        foot_h = [z[:, 1] - hh[:, 1], z[:, 2] - hh[:, 2]]
+        clearance = z[:, 3 : 3 + nc] - self.coll_radius - hh[:, 3 : 3 + nc]
+        soles = z[:, 3 + nc :] - self.sole_radius - hh[:, 3 + nc :]
+        Fe = jnp.concatenate((jnp.stack([height] + tilt + vb + wb, -1), soles, jnp.stack([-R[2][0], -R[2][1], -R[2][2]], -1)), -1)
+        return Fe, (vb, wb, foot_h, clearance, O)
+
+    def features(self, S, heights):
+        """F and the clearances of unpacked states S = (p, R, v, w, q, qd), for the start of a rollout and for the check tool."""
+        Sp = pack_state(S)
+        R = [_cols(Sp, SR + 3 * i, 3) for i in range(3)]
+        Fe, (_, _, foot_h, clearance, _) = self.view(_cols(Sp, SP, 3), R, _cols(Sp, SV, 3), _cols(Sp, SW, 3), Sp[:, SQ:SQD], self.table(heights))
+        return Fe, jnp.stack(foot_h, -1), clearance
+
+    def integrate(self, S, y, out_std, out_mean):
+        """nets.wm_integrate on the packed state S and the world model's normalized output y: the parts of the next state
+        (p, R, v, w as lists of (batch,) arrays, q and qd as arrays)."""
+        d = y * out_std + out_mean
+        p, v, w = _cols(S, SP, 3), _cols(S, SV, 3), _cols(S, SW, 3)
+        R = [_cols(S, SR + 3 * i, 3) for i in range(3)]
+        q, qd = S[:, SQ:SQD], S[:, SQD:]
+        dp, dth, dv, dw = _cols(d, 0, 3), _cols(d, 3, 3), _cols(d, 6, 3), _cols(d, 9, 3)
+        dq, dqd = d[:, 12 : 12 + J], d[:, 12 + J :]
+        Rdv, Rdw = _rx(R, dv), _rx(R, dw)
+        v1, w1, qd1 = [v[i] + Rdv[i] for i in range(3)], [w[i] + Rdw[i] for i in range(3)], qd + dqd
+        al, be = task.DT * (1 - nets.DRIFT_W), task.DT * nets.DRIFT_W
+        cy, sy = _yaw_cs(R)
+        u = [al * v[i] + be * v1[i] for i in range(3)]
+        t = [dp[0] + (cy * u[0] + sy * u[1]), dp[1] + (-sy * u[0] + cy * u[1]), dp[2] + u[2]]
+        p1 = [p[0] + (cy * t[0] - sy * t[1]), p[1] + (sy * t[0] + cy * t[1]), p[2] + t[2]]
+        gth = _rtx(R, [al * w[i] + be * w1[i] for i in range(3)])
+        E = _so3_exp([dth[i] + gth[i] for i in range(3)])
+        R1 = [[R[i][0] * E[0][j] + R[i][1] * E[1][j] + R[i][2] * E[2][j] for j in range(3)] for i in range(3)]
+        return p1, R1, v1, w1, q + dq + (al * qd + be * qd1), qd1
+
+    def integ_view(self, S, y, tab, out_std, out_mean):
+        """The next packed state and its features (one world-model step without the task's reward), for the world-model fits."""
+        p1, R1, v1, w1, q1, qd1 = self.integrate(S, y, out_std, out_mean)
+        Fe, _ = self.view(p1, R1, v1, w1, q1, tab)
+        return jnp.concatenate((jnp.stack(p1 + [R1[i][j] for i in range(3) for j in range(3)] + v1 + w1, -1), q1, qd1), -1), Fe
+
+    def tail_raw(self, S, y, a, a_last, cx, tab, scale, out_std, out_mean):
+        """From the state S, the world model's normalized output y, the actions and the step's context: the next state
+        (nets.wm_integrate), its features, the reward (task.reward of task.reward_terms) and the termination (XSoma.termination)."""
+        p1, R1, v1, w1, q1, qd1 = self.integrate(S, y, out_std, out_mean)
+        # the view of the new state
+        Fe, (vb, wb, foot_h, clearance, O) = self.view(p1, R1, v1, w1, q1, tab)
+        # task.reward_terms and task.reward
+        KP = self.KP
+        cmd, sw = _cols(cx, CC, 3), _cols(cx, CSW, 2)
+        yaw = jnp.arctan2(R1[1][0], R1[0][0])
+        dx, dy = O[:, 0, KP] - O[:, 0, KP + 1], O[:, 1, KP] - O[:, 1, KP + 1]
+        lateral = jnp.abs(jnp.cos(yaw) * dy - jnp.sin(yaw) * dx)
+        terms = {
+            "tracking_lin_vel": jnp.exp(-(jnp.square(cmd[0] - vb[0]) + jnp.square(cmd[1] - vb[1])) / 0.25),
+            "tracking_ang_vel": jnp.exp(-jnp.square(cmd[2] - wb[2]) / 0.25),
+            "ang_vel_xy": jnp.square(wb[0]) + jnp.square(wb[1]),
+            "orientation": jnp.square(R1[2][0]) + jnp.square(R1[2][1]),
+            "feet_phase": jnp.exp(-(jnp.square(foot_h[0] - sw[0]) + jnp.square(foot_h[1] - sw[1])) / 0.008),
+            "close_feet_xy": (lateral < 0.15).astype(F32),
+            "feet_ori": jnp.sqrt(jnp.square(O[:, 2, KP + 2]) + jnp.square(O[:, 2, KP + 4])) + jnp.sqrt(jnp.square(O[:, 2, KP + 3]) + jnp.square(O[:, 2, KP + 5])),
+        }
+        wt = self.rcfg
+        r = sum(task.DT * wt[k] * (scale if k in task.PENALTIES else 1.0) * terms[k] for k in terms) + task.DT * wt["alive"]
+        r = r + ((task.DT * wt["action_rate"] * scale) * jnp.square(a_last - a) + (task.DT * wt["pose"] * scale) * (task.POSE_W * jnp.square(q1 - task.DEFAULT_Q))).sum(-1)
+        # XSoma.termination
+        cmin = clearance.min(-1)
+        soft = jax.nn.sigmoid(-cmin / self.term_tau)
+        dn = (cmin < 0).astype(F32) + soft - sg(soft)
+        S1 = jnp.concatenate((jnp.stack(p1 + [R1[i][j] for i in range(3) for j in range(3)] + v1 + w1, -1), q1, qd1), -1)
+        return S1, Fe, r, dn
+
+
+def get(xs) -> Lean:
+    if getattr(xs, "_lean", None) is None:
+        xs._lean = Lean(xs)
+    return xs._lean
+
+
+def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
+    """fast.imagine with the lean step. Returns the loss and (the statistics, the bf16 inputs of every policy layer at every
+    step). `--imag_remat` has no meaning here: the tail already recomputes itself in the backward pass."""
+    c, B, H, ln = xs.cfg, xs.cfg.pi_batch, xs.cfg.horizon, get(xs)
+    assert H <= task.RESAMPLE, "at most one command resample per imagined rollout"
+    out = fast.BF16 if c.mm_bf16 in ("imag", "all") else F32
+    S0 = fast.unflatten(start["s_qpos"], start["s_qvel"])
+    xi, delay, offset, t0 = start["xi"], start["delay"], start["offset"], start["t"]
+
+    def draws(k):  # the draws of one step, in the reference's key order
+        k_o, k_c = jax.random.split(k)
+        k1, k2 = jax.random.split(k_o)
+        cmd2, freq2 = task.sample_commands(k_c, B)
+        return jax.random.uniform(k1, (B, J), minval=-0.01, maxval=0.01), jax.random.uniform(k2, (B, J), minval=-0.1, maxval=0.1), cmd2, freq2
+
+    n_q, n_qd, cmd2s, freq2s = jax.vmap(draws)(keys)
+    kstar = (task.RESAMPLE - 1 - t0) % task.RESAMPLE
+    kc, env = jnp.minimum(kstar, H - 1), jnp.arange(B)
+    after = jnp.arange(H)[:, None] > kstar[None, :]
+    cmds = jnp.where(after[..., None], cmd2s[kc, env][None], start["cmd"][None])
+    freqs = jnp.where(after, freq2s[kc, env][None], start["freq"][None])
+    ph = jax.vmap(task.gait_phase, in_axes=(0, 0, None, 0))(t0[None, :] + jnp.arange(1, H)[:, None], freqs[:-1], offset, cmds[:-1])
+    phases = jnp.concatenate((start["phase"][None], ph), 0)
+    ctx = jnp.concatenate((cmds, jnp.cos(phases), jnp.sin(phases), task.swing_height(phases), n_q, n_qd), -1)  # (H, B, 9 + 2 J)
+    in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
+    aux = (ln.table(heights), scale, nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"])
+    ns = ln.ns
+    lk = bool(getattr(c, "lnk", 0))  # the normalized layers as one own kernel per direction (lnk.py)
+
+    tail = ln.tail
+    if c.kin in (4, 5) and not getattr(xs, "tail_stub", False):  # the tail as one own CUDA kernel per direction (tailk.py, tailgen.py)
+        from . import tailk
+
+        tail, aux = tailk.make(xs), (aux[0], tailk.pack_consts(*aux))
+
+    def step(carry, x):
+        S, Fe, a_last = carry
+        cx, tp = x
+        obs = jnp.concatenate((a_last, 0.25 * Fe[:, FW : FW + 3], cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
+                               (S[:, SQ:SQD] - task.DEFAULT_Q) + cx[:, CNQ : CNQ + J], 0.05 * (S[:, SQD:] + cx[:, CNQD:]),
+                               Fe[:, FS + ns :], cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
+        a, ins = fast.mlp_apply(pi, jnp.clip(obs, -task.OBS_CLIP, task.OBS_CLIP), "elu", 1e-6, out, defer=True, taps=tp, lnk=lk)
+        tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+        x_in = jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD], xi), -1)
+        y, _ = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, lnk=lk, frozen=lk)
+        S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
+        return (S1, F1, a), (r, d, ins)
+
+    init = (pack_state(S0), ln.features(S0, heights)[0], start["a_last"])
+    _, (r, d, ins) = jax.lax.scan(step, init, (ctx, taps), unroll=c.imag_unroll)
+    alive = jnp.cumprod(1 - d, 0)
+    alive_before = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
+    disc = c.gamma ** jnp.arange(H, dtype=jnp.float32)[:, None]
+    G = (disc * alive_before * r).sum(0)
+    return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins)
+
+
+def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, unroll=True, taps=None):
+    """train.XSoma.wm_rollout with the lean state layout, kinematics and terrain lookup (the network call is the reference's).
+    Returns the k predicted states as (B, k, ...) per state part."""
+    ln, c, bf = get(xs), xs.cfg, xs.cfg.mm_bf16 == "all"
+    tab, ns = ln.table(heights), ln.ns
+    in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
+    out_std, out_mean = nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"]
+    kern = c.kin == 5  # the kernel tail (integration and view in one kernel per direction, its reward part unused) and the
+    #                    fast layer forms (fast.mlp_apply, with the LayerNorm kernels under --lnk 1)
+    if kern:
+        from . import tailk
+
+        tail, aux = tailk.make(xs), (tab, tailk.pack_consts(tab, 1.0, out_std, out_mean))
+        za, zc = jnp.zeros((targets.shape[0], J), F32), jnp.zeros((targets.shape[0], tailk._K.NCX), F32)
+        out, lk = (fast.BF16 if bf else F32), bool(getattr(c, "lnk", 0))
+
+    def step(carry, x):
+        Sp, Fe = carry
+        tgt, xi = x[0], x[1]
+        ins = ()
+        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - Sp[:, SQ:SQD], xi), -1)
+        if kern:
+            if taps is None:
+                y, _ = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, lnk=lk)
+            else:  # --wm_defer 1 (TRACK-XSOMA generation 11): constant weights and biases, taps on the pre-activations
+                y, ins = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, defer=True, taps=x[2], lnk=lk)
+            S1, F1, _, _ = tail(Sp, y, za, za, zc, aux)
+        else:
+            y = nets.mlp_apply(wm["net"], (x_in - in_mean) / in_std, jax.nn.silu, out_bf16=bf)
+            S1, F1 = ln.integ_view(Sp, y, tab, out_std, out_mean)
+        return (S1, F1), (S1, ins)
+
+    if taps is not None and not kern:
+        raise ValueError("--wm_defer 1 needs --kin 5")
+    seq = (jnp.swapaxes(targets, 0, 1), jnp.swapaxes(xis, 0, 1)) + (() if taps is None else (taps,))
+    _, (Ss, ins) = jax.lax.scan(step, (pack_state(S), ln.features(S, heights)[0]), seq, unroll=unroll)
+    Ss = jnp.swapaxes(Ss, 0, 1)
+    parts = (Ss[..., SP:SR], Ss[..., SR:SV].reshape(Ss.shape[:-1] + (3, 3)), Ss[..., SV:SW], Ss[..., SW:SQ], Ss[..., SQ:SQD], Ss[..., SQD:])
+    return parts if taps is None else (parts, ins)

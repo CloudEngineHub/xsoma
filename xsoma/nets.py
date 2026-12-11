@@ -26,7 +26,7 @@ from .rot import mat_to_6d, mm3, mv3, so3_exp, so3_log, tr3, yaw_mat
 BF16 = jnp.bfloat16
 
 
-def mlp_init(key, sizes, layer_norm=False):
+def mlp_init(key, sizes, layer_norm=False, norm="ln"):
     """torch.nn.Linear's default init (U(+-1/sqrt(fan_in))); weights stored (in, out); LayerNorm on every hidden layer if set."""
     layers = []
     for k, (i, o) in zip(jax.random.split(key, len(sizes) - 1), zip(sizes[:-1], sizes[1:])):
@@ -35,7 +35,10 @@ def mlp_init(key, sizes, layer_norm=False):
         layers.append({"w": jax.random.uniform(kw, (i, o), minval=-bound, maxval=bound), "b": jax.random.uniform(kb, (o,), minval=-bound, maxval=bound)})
     if layer_norm:
         for layer in layers[:-1]:
-            layer["ln_g"], layer["ln_b"] = jnp.ones(layer["b"].shape[0]), jnp.zeros(layer["b"].shape[0])
+            if norm == "rms":  # TRACK NN: RMSNorm, a gain and no bias
+                layer["rms_g"] = jnp.ones(layer["b"].shape[0])
+            else:
+                layer["ln_g"], layer["ln_b"] = jnp.ones(layer["b"].shape[0]), jnp.zeros(layer["b"].shape[0])
     return layers
 
 
@@ -52,6 +55,8 @@ def mlp_apply(layers, x, act, ln_eps: float = 1e-5, out_bf16: bool = False):
             mu = h.mean(-1, keepdims=True)
             var = ((h - mu) ** 2).mean(-1, keepdims=True)
             h = (h - mu) * jax.lax.rsqrt(var + ln_eps) * layer["ln_g"] + layer["ln_b"]
+        elif "rms_g" in layer:  # TRACK NN: RMSNorm (arXiv 1910.07467): one row reduction, no mean pass
+            h = h * jax.lax.rsqrt((h * h).mean(-1, keepdims=True) + ln_eps) * layer["rms_g"]
         h = act(h)
 
 
@@ -106,10 +111,10 @@ def invariant_features(S, h):
 DRIFT_W = 0.625  # weight of the new velocity in the drift: (n + 1) / (2 n) for n = 4 semi-implicit physics substeps
 
 
-def wm_init(key, in_dim: int, out_dim: int, hidden):
+def wm_init(key, in_dim: int, out_dim: int, hidden, norm="ln"):
     """World-model parameters and normalizers. The last layer starts at zero, so the untrained network predicts the mean change
     of the data (the output normalizer's mean)."""
-    layers = mlp_init(key, [in_dim, *hidden, out_dim], layer_norm=True)
+    layers = mlp_init(key, [in_dim, *hidden, out_dim], layer_norm=True, norm=norm)
     layers[-1]["w"] = jnp.zeros_like(layers[-1]["w"])
     layers[-1]["b"] = jnp.zeros_like(layers[-1]["b"])
     return {"net": layers}, {"in_norm": rn_init(in_dim), "out_norm": rn_init(out_dim), "inc_norm": rn_init(out_dim)}
@@ -179,13 +184,16 @@ def state_error(S_hat, S):
 
 
 # ---------------------------------------------------------------- policy
-def pi_init(key, obs_dim: int, act_dim: int):
+def pi_init(key, obs_dim: int, act_dim: int, norm="ln", hidden=(512, 256, 128)):
     """Policy parameters: layers of 512, 256 and 128 units, orthogonal weights, zero biases, a LayerNorm after the first layer."""
     orth = jax.nn.initializers.orthogonal
-    sizes = [obs_dim, 512, 256, 128, act_dim]
-    gains = [np.sqrt(2), np.sqrt(2), np.sqrt(2), 0.01]
-    layers = [{"w": orth(g)(k, (i, o)), "b": jnp.zeros(o)} for k, (i, o), g in zip(jax.random.split(key, 4), zip(sizes[:-1], sizes[1:]), gains)]
-    layers[0]["ln_g"], layers[0]["ln_b"] = jnp.ones(512), jnp.zeros(512)
+    sizes = [obs_dim, *hidden, act_dim]  # TRACK NN: --pi_hidden
+    gains = [np.sqrt(2)] * len(hidden) + [0.01]
+    layers = [{"w": orth(g)(k, (i, o)), "b": jnp.zeros(o)} for k, (i, o), g in zip(jax.random.split(key, len(sizes) - 1), zip(sizes[:-1], sizes[1:]), gains)]
+    if norm == "rms":  # TRACK NN
+        layers[0]["rms_g"] = jnp.ones(sizes[1])
+    elif norm == "ln":
+        layers[0]["ln_g"], layers[0]["ln_b"] = jnp.ones(sizes[1]), jnp.zeros(sizes[1])
     return layers
 
 

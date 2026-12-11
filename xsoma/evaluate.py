@@ -127,7 +127,15 @@ def load_policy(path, which="avg"):
 def make_sim(n=2048, scale=0.5, sole_friction=False, preset="fast_sac", terrain="mix"):
     """The evaluation simulator; the defaults are the setting that Holosoma's MuJoCo Warp baselines train in (terrain scale 0.5,
     sole friction fixed at 0.8)."""
-    return Sim(SimCfg(num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset, sole_friction=sole_friction, random_start=False))
+    kw = {}
+    ph = os.environ.get("XS_EVAL_PHYS", "")  # diagnostic only: "nabla:<mode>:<cap_points>[:<ncon>:<nrows>]", unset = MuJoCo Warp
+    if ph.startswith("nabla"):
+        w = ph.split(":")
+        kw = {"physics": "nabla", "nabla_mode": w[1] if len(w) > 1 else "analytic", "nabla_cap_points": int(w[2]) if len(w) > 2 else 3}
+        if len(w) > 4:
+            kw.update(nabla_nconmax=int(w[3]), nabla_njmax=int(w[4]))
+        print(f"[eval] DIAGNOSTIC physics {kw}", flush=True)
+    return Sim(SimCfg(num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset, sole_friction=sole_friction, random_start=False, **kw))
 
 
 def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):

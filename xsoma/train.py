@@ -21,6 +21,7 @@ one iteration) and `main` (the loop with logging, checkpoints and the final eval
 from __future__ import annotations
 
 import argparse
+import collections
 import dataclasses
 import gc
 import json
@@ -51,18 +52,38 @@ class Config:
     #                           makes a policy that looks 1 s ahead value not falling
     sole_friction: int = 1  # friction randomization reaches the soles (Holosoma's MuJoCo backends keep them at 0.8)
     random_start: int = 1  # episode counters start uniform in [0, 1000), so episodes end at different times (as Holosoma's PPO)
+    stagger: int = 0  # 1: the episode after a fall times out at a step drawn from U{1..1000} (sim.SimCfg.stagger), so the time-outs
+    #                   of the worlds stay spread over the cycle. 0: they come as one wave per 1001 iterations (MEASURED)
     # schedule
     minutes: float = 15.0  # training time, start-up excluded
     env_steps: int = 1  # env steps of all envs per iteration
     buffer_steps: int = 200  # replay buffer length in env steps (x num_envs transitions)
+    #                          xm campaign (TRACK-XSALGO, patch XSALGO_02, label ALGO): the recipe REC is
+    #                          --pi_lr 2e-3 --pi_ema 0.95 --buffer_steps 100 --wm_only_iters 100. It passes the target after
+    #                          about 385 iterations instead of 1077 at the same cost per iteration (4 runs against 4 on
+    #                          H200 and on L40S), and holds its level over the published 15 minutes (4 seeds)
     warmup_steps: int = 32  # env steps collected before the first iteration
-    wm_only_iters: int = 200  # first iterations, which fit only the world model (no policy updates)
+    wm_defer: int = 0  # 1 (with --kin 5): the weight and bias gradients of a world-model fit come from ONE product per layer
+    #                    over all steps of the window (fast.deferred_grads, as in the policy update) in place of one per step
+    first_calls: str = "off"  # parc (layout AWL on the README clock, --prime 0 --warm_learn 0): the world-model card and the learner
+    #                           card make the first call of each of their programs beside the actor's warm-up collection, inside the
+    #                           clock, on copies of their states and zero inputs, results dropped (see multi_gpu.run_awl)
+    lib_start: int = 0  # 1: library start-up at the process start: one small matrix product per card, before the build, the compilation and the clock (see lib_start)
+    prime: int = 0  # layout 1GPU (TRACK-XSOMA generation 11): N > 0 runs the warm-up and N iterations of the compiled programs
+    #                 BEFORE the training clock on the first state, drops that state and starts the clock on a fresh state of the
+    #                 same seed. The first calls of the programs (library handles, kernel modules, allocator growth) then lie
+    #                 outside the clock, as in the sweep engine's workers. The algorithm and its start are unchanged. Use with
+    #                 --flat 1. Name it with every number.
+    wm_only_iters: int = 200  # first iterations, which fit only the world model (no policy updates); REC: 100
     # world model
     wm_hidden: str = "512,512,512"  # hidden layer widths
     wm_window: int = 8  # steps per training window; the model predicts them open loop
     wm_batches: int = 3  # gradient steps per iteration
     wm_batch: int = 2048  # windows per gradient step
     wm_lr: float = 4e-4
+    wm_lr_end: float = 1.0  # the world-model rate falls linearly to wm_lr x wm_lr_end, from iteration wm_decay_at over wm_decay_len iterations (1.0 = off)
+    wm_decay_at: int = 100
+    wm_decay_len: int = 50
     wm_muon: int = 1  # Muon on the hidden weight matrices, Adam elsewhere (BlinkMimic's MuonAdam)
     wm_gate: float = 2.0  # skip an iteration's policy updates while the world-model loss exceeds wm_gate x its running average
     wm_eval: int = 1  # once per log interval, check the world model open loop on 32-step windows of real data
@@ -70,10 +91,16 @@ class Config:
     horizon: int = 48  # imagined steps per update (0.96 s)
     pi_batch: int = 2048  # imagined rollouts per update
     pi_updates: int = 2  # policy updates per iteration
-    pi_lr: float = 3e-4
+    pi_lr: float = 3e-4  # xm campaign (TRACK-XSALGO, patch XSALGO_01, label ALGO): --pi_lr 2e-3 passes the target after about
+    #                      640 iterations instead of 1070 at the same cost per iteration (4 runs against 4 on H200 and on L40S)
+    pi_lr_end: float = 1.0  # TRACK-XSOMA generation 12 (ALGO): the policy rate falls linearly to pi_lr x pi_lr_end, from iteration pi_decay_at over pi_decay_len iterations (1.0 = off, the constant rate)
+    pi_decay_at: int = 300
+    pi_decay_len: int = 300
+    pi_lr_warm: int = 0  # ALGO: the policy rate rises linearly over the first pi_lr_warm policy iterations after the start phase (0 = off). The first updates meet a young world model. The four-card recipe L1 needs it (x1.16 in seconds without it, sweep engine, 4 seeds)
     pi_clip: float = 1.0  # gradient-norm clip
     pi_gn_gate: float = 10.0  # skip an update whose gradient norm exceeds pi_gn_gate x the running average
-    pi_ema: float = 0.995  # the evaluated policy is an exponential moving average of the trained one
+    pi_ema: float = 0.995  # the evaluated policy is an exponential moving average of the trained one; REC: 0.95 (the
+    #                        average of a fast-moving policy lags it: 0.995 spans 100 iterations, 0.95 spans 10)
     gamma: float = 0.99  # discount of the imagined return
     action_noise: float = 0.3  # std of the collected actions' Gaussian exploration noise
     det_share: float = 0.5  # share of envs that collect without noise, spread over the terrain; when every collected action is
@@ -96,8 +123,103 @@ class Config:
     xla_flags: str = "--xla_gpu_enable_triton_gemm=false"  # extra XLA flags, comma-separated, set before JAX's backend starts
     #                                                        (cuBLAS for every GEMM: faster on Hopper, neutral elsewhere)
     # several GPUs (multi_gpu.py)
-    layout: str = "1GPU"  # 1GPU | AL: GPU 0 collects and fits the world model, the other GPUs update the policy
+    layout: str = "1GPU"  # 1GPU | AL: GPU 0 collects and fits the world model, the other GPUs update the policy | AWL (xm
+    #                       campaign): GPU 0 collects, GPU 1 holds the replay buffer and fits the world model, the others update the policy
     learners: int = 0  # AL: the number of GPUs that update the policy; 0: every visible GPU but the first
+    # xm campaign (TRACK-XSOMA); the defaults are the published behaviour
+    fast: int = 0  # 1: the fast learner (fast.py): the same policy update with fewer, larger GPU kernels
+    lite: int = 0  # 1: a program gets only the state it changes. The world-model and policy programs do not take the simulator
+    #                state (MEASURED on an L40S: passing it through costs 2.3 ms per program call), collection does not take
+    #                the constant World. The computations are the same.
+    one_fetch: int = 0  # 1: the statistics of a log interval come to the host as one array (one transfer). MEASURED on an
+    #                     L40S: fetching them one by one (about 20 device scalars per iteration) costs about 14 ms per iteration.
+    ring: int = 0  # 1: every program writes its statistics of the iteration into a buffer inside the training state
+    #                (log_every rows) and returns none. The host fetches the buffer once per log line. MEASURED on an L40S:
+    #                the statistics arrays that the host keeps alive until the log line cost 14 ms per iteration. Same values.
+    flat: int = 0  # 1: the policy program has no branch and no loop around its updates (plain sequences of GPU kernels, which
+    #                XLA records into CUDA graphs). A skipped update is computed and discarded (select), and before
+    #                wm_only_iters the host starts a small idle program instead. Same values. --imag_unroll 12 or 48 on top
+    #                is faster again but compiles for 7 or 20 minutes (MEASURED on an L40S box). The loop around the
+    #                world-model fits stays: without it the fits were slower (12.8 against 11.9 ms).
+    # xm campaign (TRACK NN, label ALGO); the defaults are the published networks
+    wm_norm: str = "ln"  # ln | rms: the normalization after every hidden layer of the world model (rms = RMSNorm, gain only)
+    pi_norm: str = "ln"  # ln | rms | none: the normalization after the first policy layer
+    pi_hidden: str = "512,256,128"  # hidden layer widths of the policy (xs-nn02)
+    pi_sym: int = 0  # 1: the policy commutes with the left-right mirror of the robot, by weight ties (sym.py). Label ALGO.
+    pi_sym_until: int = 0  # with --pi_sym 1, layout 1GPU: N > 0 ties the policy only below iteration N. It learns both body sides from
+    #                        every rollout early and is free later (the fully tied policy falls more often late in 15 min runs)
+    # kin 5 = kin 4, and the world-model fits run on the lean rollout with the same kernel tail and the fast layer forms
+    # kin 4 = kin 1 with the tail (integration, kinematics, terrain, reward, termination) as ONE own CUDA kernel per direction
+    #         (tailk.py, tailgen.py, native/xtk.cpp; build with bash native/build_xtk.sh; not with --pi_grads above 1)
+    # kin 3 and 4 are TRACK-XSOMA's later forms (patches XSOMA_05, XSOMA_06): 3 = the lean tail with JAX's own backward pass,
+    # 4 = the tail as ONE own CUDA kernel per direction (tailgen.py, tailk.py, native/xtk.cpp, build with bash native/build_xtk.sh)
+    lnk: int = 0  # 1 (with --fast 1 and --kin 1, 3, 4 or 5): every normalized layer of the imagined step (bias, LayerNorm or
+    #               RMSNorm, activation and the cast to the next GEMM's type) is ONE own CUDA kernel per direction (lnk.py,
+    #               the same library as --kin 4: bash native/build_xtk.sh). Same math, the fp32 sums run in another order.
+    kin: int = 0  # 1 (with --fast 1): the lean imagined step (lean.py): packed state and features, integration, kinematics,
+    #               terrain, reward and termination as one function that recomputes itself in the backward pass, kinematics
+    #               in two segments from constant matrix products. Same algorithm (fp32 rounding order differs).
+    #               2: the world-model fits use the same state layout, kinematics and terrain lookup as well (MEASURED on
+    #               an L40S: no gain there, 12.0 against 11.7 ms for the three fits. Not yet measured on H200).
+    pi_grads: int = 1  # layout AL (TRACK-XSLAYOUT): gradients per learner and round. G > 1: one learner takes G gradients of pi_batch
+    #                    rollouts each from the same policy in ONE imagination program (G x pi_batch rollouts) and the learners apply
+    #                    all L x G gradients one after another. That is the published update rule of the 3- and 4-GPU layouts (stale
+    #                    gradients within a round) on fewer cards: 2 GPUs with G = 2 make the updates of the published 3-GPU layout.
+    #                    An iteration has ceil(pi_updates / (L x G)) rounds. Label ALGO against the same card count.
+    learn_every: int = 1  # layout AWL (TRACK-XSLAYOUT): the learners make one round of L x pi_grads updates every this many
+    #                       iterations, so an iteration has L x pi_grads / learn_every policy updates. Label ALGO.
+    pi_mean: int = 0  # layouts AL and AWL (TRACK-XSLAYOUT): 1: the learners average their gradients of a round into ONE update
+    #                   (the one-GPU update rule on L x pi_batch rollouts, computed in parallel). With --pi_batch 2048 / L the
+    #                   update is that of one GPU and the round is shorter. Label ALGO (fewer updates per iteration).
+    pi_ahead: float = 0.0  # layouts AL and AWL (TRACK-XSLAYOUT): > 0: the j-th gradient of a round (j = 0 .. L x pi_grads - 1) is
+    #                        taken at the policy moved j predicted Adam steps ahead (pi - pi_ahead * j * lr * m_hat / sqrt(v_hat), the
+    #                        step Adam takes when the next gradient equals its first moment), so every gradient of the round is
+    #                        taken near the policy it is applied to (weight prediction for delayed gradients). 1.0 = the full
+    #                        predicted step. 0 = the published rule (all gradients of a round from the same policy). Label ALGO.
+    njmax: int = 576  # constraint rows per world of the simulator (sim.SimCfg.njmax)
+    nconmax: int = 96  # contacts per world of the simulator's contact pool (sim.SimCfg.nconmax)
+    # xm campaign (TRACK-XSALGO, patch XSALGO_03, label ALGO); the default is the published recipe
+    pi_muon: int = 0  # 1: Muon on the policy's hidden weight matrices (as the world model has it), Adam elsewhere
+    # xm campaign (TRACK-XSLAYOUT patch XSLAYOUT_04 and the recipe fields of TRACK-XSALGO, merged by hand by TRACK-INTEGRATE generation 7); the defaults are the published recipe
+    awl_persist: int = 0  # layout AWL with --learn_every 0 (MACH): 1: every buffer of the learners' program keeps its address from
+    #                       call to call, so XLA starts the program's CUDA graph without rewriting it (0.4 ms of the host in place
+    #                       of 3 to 4 ms with --flat 1 --imag_unroll 48, the one-graph form). How: the message is copied into
+    #                       two holders by small programs that donate them, the packed policy is written into the buffer of the
+    #                       last one, the actor's copy goes through the host, and free holes of the right sizes keep the small
+    #                       buffers of a round away from the program's temporary block (multi_gpu.fence). Same numbers.
+    #                       The averaged policy, the round's statistics and the non-finite count ride behind the packed policy,
+    #                       so a log line and a checkpoint read the host copy of the newest FINISHED round and never wait for
+    #                       the learner cards (before: 14 ms of the main thread per log line, 1.5 rounds lost).
+    awl_pipe: int = 0  # layout AWL with --learn_every 0 (ALGO timing, with TRACK-XSOMA's XSOMA_19): 1: ONE round in flight. The host
+    #                    starts the next round while the learner cards still work on the last one, so a round takes the card
+    #                    time alone. The actor gets each policy one round later. With --awl_persist 1 two copies of the
+    #                    learners' program take turns (each keeps its own temporary block) and two holders keep the policies.
+    warm_learn: int = 0  # layouts AL and AWL (TRACK-XSLAYOUT): 1: the learners' program runs once on a copy of the learners' state
+    #                      and an all-zero message (flag `active` 0, outputs dropped) BEFORE the training clock starts, so its
+    #                      first-call cost (about 1 s on two H200 learner cards) is paid with the compilation. The training is
+    #                      unchanged bit for bit. Label MACH, but say it with every number: it moves start-up cost out of the clock.
+    pi_gloop: int = 0  # layouts AL and AWL (TRACK-XSLAYOUT): 1 with --pi_grads G > 1: a learner takes its G gradients as G separate
+    #                    chains of ONE program instead of one batched (vmap) imagination. Same update rule as --pi_grads G. The
+    #                    kernel tail (--kin 4, 5) works in this form, and the chains may run side by side inside XLA's CUDA graph.
+    awl_ldevs: str = ""  # layout AWL (TRACK-XSLAYOUT): the learners' cards as device numbers, for example 2,3,0 = a third learner
+    #                      beside the actor on card 0 (the order is the order of the gradients in a round). Empty: cards 2 .. L + 1.
+    #                      Each card at most once (JAX refuses a mesh that names a device twice). Label ALGO (more gradients per round).
+    awl_rounds: int = 1  # layout AWL (TRACK-XSLAYOUT): rounds of the learners per message. The message carries the starts of
+    #                      awl_rounds rounds and the learners make them one after the other (sequential updates), so an iteration
+    #                      has awl_rounds x L x pi_grads / learn_every policy updates. Label ALGO.
+    pi_ema_warm: float = 0.0  # K > 0: the policy average uses the decay min(pi_ema, (1 + t) / (K + t)) after t accepted policy
+    #                           updates (0: the fixed decay pi_ema from the first update on, the published average)
+    pi_b1: float = 0.9  # Adam beta1 of the policy (published 0.9)
+    pi_b2: float = 0.95  # Adam beta2 of the policy (published 0.95)
+    pi_mom: float = 0.95  # momentum of Muon on the policy's hidden matrices (only with pi_muon 1)
+    wm_b2: float = 0.999  # Adam beta2 of the world model's non-Muon leaves (published 0.999)
+    phys_call: str = "mjx"  # mjx (reference) | thin (one direct MuJoCo Warp call per policy step, xsoma/thin.py): the same physics
+    phys_fuse: int = 0  # thin: 1 = fused backward tree passes, 2 = also fused solver trips (9 instead of 12 launches per trip)
+    nabla_mode: str = "analytic"  # NablaEngine heightfield contact rule: analytic (sample points) | native (prisms)
+    nabla_cap_points: int = 3  # NablaEngine, mode analytic: sample points per capsule
+    physics: str = "mjwarp"  # the physics of collection: mjwarp (MuJoCo Warp, the reference) | nabla (NablaEngine's generated CUDA,
+    #                          sim.Sim._init_nabla; its heightfield contact rule differs, so this is another algorithm). The
+    #                          evaluation always runs on MuJoCo Warp.
 
 
 # The world-model loss measures each state dimension's error in units of its typical one-step change, but never below these
@@ -121,6 +243,88 @@ def set_jax(cache_dir: str = ""):
         jax.config.update("jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir")
 
 
+_WorldView = collections.namedtuple("_WorldView", "heights")
+_EnvView = collections.namedtuple("_EnvView", "world scale")
+
+
+def no_env(fn):
+    """`fn(carry) -> (carry, ...)` reads of the simulator state only the terrain heights and the penalty scale. The returned
+    function takes the carry without "env", and the heights and the scale as separate (not donated) arguments."""
+
+    def run(sub, heights, scale):
+        out = fn({**sub, "env": _EnvView(_WorldView(heights), scale)})
+        return ({k: v for k, v in out[0].items() if k != "env"},) + tuple(out[1:])
+
+    return run
+
+
+def with_env(prog):
+    """Call a compiled `no_env` program with a whole carry, as the host loop calls every program."""
+
+    def call(carry):
+        e = carry["env"]
+        out = prog({k: v for k, v in carry.items() if k != "env"}, e.world.heights, e.scale)
+        out[0]["env"] = e
+        return out
+
+    return call
+
+
+def no_world(fn):
+    """Collection without the constant World among its donated and returned state (`with_world` is the host side)."""
+
+    def run(carry, world):
+        out, st = fn({**carry, "env": carry["env"]._replace(world=world)})
+        return {**out, "env": out["env"]._replace(world=None)}, st
+
+    return run
+
+
+def with_world(prog):
+    def call(carry):
+        e = carry["env"]
+        out, st = prog({**carry, "env": e._replace(world=None)}, e.world)
+        out["env"] = out["env"]._replace(world=e.world)
+        return out, st
+
+    return call
+
+
+def lower_lite(xs, carry, extra=()):
+    """The lowered programs of `--lite 1` and their host-side wrappers: collection, the world-model fits, and `extra`
+    (name, fn) programs that do not change the simulator state (the policy updates, layout AL's message)."""
+    env = carry["env"]
+    sub = {k: v for k, v in carry.items() if k != "env"}
+    lowered = {"collect": jax.jit(no_world(xs.collect_iter), donate_argnums=(0,)).lower({**carry, "env": env._replace(world=None)}, env.world)}
+    wrap = {"collect": with_world}
+    for name, fn in (("wm", xs.wm_iter),) + tuple(extra):
+        lowered[name] = jax.jit(no_env(fn), donate_argnums=(0,)).lower(sub, env.world.heights, env.scale)
+        wrap[name] = with_env
+    return lowered, wrap
+
+
+RING_W = 64  # `--ring 1`: float32 values per program and iteration in the statistics ring
+RING_SLOT = {"collect": 0, "wm": 1, "pi": 2}  # the ring's slot of each program (layout AL: "pi" is the actor's message)
+
+
+def ring_rows(xs, ring, names=("collect", "wm", "pi")):
+    """The statistics that `--ring 1` programs wrote, from the fetched ring (log_every, slots, RING_W): one dict per iteration
+    with each program's statistics tree under its name."""
+    out = []
+    for i in range(ring.shape[0]):
+        row = {}
+        for name in names:
+            tdef, spec = xs.stat_spec[name]
+            vals, j = [], 0
+            for shape in spec:
+                n = int(np.prod(shape))
+                vals.append(ring[i, RING_SLOT[name], j : j + n].reshape(shape))
+                j += n
+            row[name] = jax.tree.unflatten(tdef, vals)
+        out.append(row)
+    return out
+
+
 def target_q(a):
     """Joint position targets of the PD law for raw actions a (Holosoma: default pose + 0.25 a)."""
     return task.DEFAULT_Q + task.ACTION_SCALE * a
@@ -135,8 +339,11 @@ class XSoma:
         self.cfg = c = cfg
         set_jax(c.jax_cache)
         self.sim = Sim(SimCfg(num_envs=c.num_envs, terrain=c.terrain, terrain_scale=c.terrain_scale, foot=c.foot, preset=c.preset,
-                              sole_friction=bool(c.sole_friction), random_start=bool(c.random_start), seed=42 + c.seed))  # fmt: skip
+                              sole_friction=bool(c.sole_friction), random_start=bool(c.random_start), stagger=bool(c.stagger), seed=42 + c.seed, njmax=c.njmax, nconmax=c.nconmax,
+                              phys_call=c.phys_call, phys_fuse=c.phys_fuse, physics=c.physics, nabla_mode=c.nabla_mode, nabla_cap_points=c.nabla_cap_points))  # fmt: skip
         self.J = task.J
+        self.sym = None  # the mirror maps of sym.py (--pi_sym 1), built in init
+        self.stat_spec = {}  # `--ring 1`: the tree and the shapes of each program's statistics, noted when it is traced
         self.n_soles = len(self.sim.sole_radius)  # the number of sole collider points
         J = self.J
         # error floors of the world-model loss for every state dimension: ERR_FLOOR's four groups, then q and qd
@@ -152,11 +359,20 @@ class XSoma:
         rec_t = rb.flatten({**rec_t, "ok": jax.ShapeDtypeStruct((c.num_envs,), jnp.float32)})
         self.xi_dim = rec_t["xi"].shape[-1]
         self.wm_in = (13 + 2 * J) + self.n_soles + J + self.xi_dim  # invariant state, sole clearances, PD error, dynamics context
-        pi = nets.pi_init(ks[1], task.ACTOR_DIM, J)
+        pi = nets.pi_init(ks[1], task.ACTOR_DIM, J, norm=c.pi_norm, hidden=widths(c.pi_hidden))
+        if c.pi_sym_until and not (c.pi_sym and c.layout == "1GPU"):  # the multi-card learners pass no iteration: the tie would stay
+            raise ValueError("--pi_sym_until needs --pi_sym 1 and --layout 1GPU")
+        if c.pi_sym:  # the mirror tie: prove the maps once, then start from tied weights
+            from . import sym
+
+            if self.sym is None:
+                self.sym = sym.build(self)
+                sym.check(self, self.sym)
+            pi = sym.tie_init(pi, self.sym["pi"])
         # wm: network weights, wm_b: its normalizers; 12 + 2 J outputs: the changes of position, rotation, v, w (3 each), q, qd
-        wm, wm_b = nets.wm_init(ks[2], self.wm_in, 12 + 2 * J, widths(c.wm_hidden))
+        wm, wm_b = nets.wm_init(ks[2], self.wm_in, 12 + 2 * J, widths(c.wm_hidden), norm=c.wm_norm)
         # Muon masks (Muon where True, Adam elsewhere): none for the policy, the hidden weight matrices for the world model
-        self.pi_mask = jax.tree.map(lambda _: False, pi)
+        self.pi_mask = nets.muon_mask(pi) if c.pi_muon else jax.tree.map(lambda _: False, pi)
         self.wm_mask = {"net": nets.muon_mask(wm["net"]) if c.wm_muon else jax.tree.map(lambda _: False, wm["net"])}
         # avg: the averaged policy that gets evaluated; wm_ema, gn_ema: the running averages behind the two gates; wm_ok: the
         # world-model gate's verdict for the iteration; nonfinite: the number of non-finite policy gradients
@@ -165,9 +381,23 @@ class XSoma:
                  "opt_pi": optim.init(pi, self.pi_mask), "opt_wm": optim.init(wm, self.wm_mask),
                  "key": ks[3], "it": jnp.zeros((), jnp.int32), "env_steps": jnp.zeros((), jnp.float32), "nonfinite": jnp.zeros((), jnp.int32),
                  "wm_ema": jnp.zeros((), jnp.float32), "gn_ema": jnp.zeros((), jnp.float32), "wm_ok": jnp.ones((), bool)}  # fmt: skip
+        if c.ring:
+            carry["ring"] = jnp.zeros((c.log_every, len(RING_SLOT), RING_W), jnp.float32)
         # make weakly typed scalars strongly typed, so that the carry has the same types going into and coming out of each program
         strong = lambda x: jnp.asarray(x, dtype=x.dtype) if isinstance(x, jax.Array) and x.weak_type else x  # noqa: E731
         return jax.tree.map(strong, carry)
+
+    def ring_out(self, name, carry, stats, it):
+        """The end of an iteration program. `--ring 1`: write the program's statistics into row `it` % log_every of the
+        carry's ring and return none of them (the host reads the ring once per log line, see ring_rows)."""
+        if not self.cfg.ring:
+            return carry, stats
+        leaves, tdef = jax.tree.flatten(stats)
+        self.stat_spec[name] = (tdef, [x.shape for x in leaves])
+        v = jnp.concatenate([jnp.ravel(x).astype(jnp.float32) for x in leaves])
+        assert v.size <= RING_W, f"{name}: {v.size} statistics values, the ring holds {RING_W}"
+        ring = carry["ring"].at[it % self.cfg.log_every, RING_SLOT[name], : v.size].set(v)
+        return {**carry, "ring": ring}, {}
 
     # ------------------------------------------------------------------ collection
     def record(self, s, s1, tr):
@@ -203,9 +433,14 @@ class XSoma:
         return self.ingest({**carry, "env": s1}, flat), stats
 
     # ------------------------------------------------------------------ world model
-    def wm_rollout(self, wm, wm_b, S, targets, xis, heights, unroll=True):
+    def wm_rollout(self, wm, wm_b, S, targets, xis, heights, unroll=True, taps=None):
         """Open-loop rollout of the world model from the state S, fed with a window's recorded PD targets and its own predictions.
         Returns the k predicted states, (B, k, ...) per state part."""
+
+        if self.cfg.kin in (2, 5):
+            from . import lean
+
+            return lean.wm_rollout(self, wm, wm_b, S, targets, xis, heights, unroll, taps)
 
         def step(S, x):
             tgt, xi = x
@@ -216,24 +451,70 @@ class XSoma:
         _, Ss = jax.lax.scan(step, S, (jnp.swapaxes(targets, 0, 1), jnp.swapaxes(xis, 0, 1)), unroll=unroll)
         return tuple(jnp.swapaxes(P, 0, 1) for P in Ss)
 
-    def wm_loss(self, wm, wm_b, w, heights):
+    def wm_loss(self, wm, wm_b, w, heights, taps=None):
         """World-model loss on windows w: the squared open-loop error of every state dimension (in units of its typical one-step
         change, at least its ERR_FLOOR), averaged over the dimensions and the windows, and summed over each window's valid steps.
         Also returns the error at the last step of each window."""
-        S_hat = self.wm_rollout(wm, wm_b, unflatten(w["s_qpos"][:, 0], w["s_qvel"][:, 0]), w["target"], w["xi"], heights)
+        S_hat = self.wm_rollout(wm, wm_b, unflatten(w["s_qpos"][:, 0], w["s_qvel"][:, 0]), w["target"], w["xi"], heights, taps=taps)
+        ins = None
+        if taps is not None:  # --wm_defer 1: the layers' bf16 inputs of every step come back for the deferred weight gradients
+            S_hat, ins = S_hat
         S_true = unflatten(w["s1_qpos"], w["s1_qvel"])
         std = jnp.maximum(nets.rn_std(wm_b["inc_norm"], 1e-4), self.err_floor)
         e = ((nets.state_error(S_hat, S_true) / std) ** 2).mean(-1)
-        return (e * w["mask"]).sum() / w["mask"].shape[0], e[:, -1]
+        loss = (e * w["mask"]).sum() / w["mask"].shape[0]
+        return (loss, e[:, -1]) if taps is None else (loss, (e[:, -1], ins))
+
+    def wm_vg(self, wm, wm_b, w, heights):
+        """((loss, error at the last step), gradient) of wm_loss. `--wm_defer 1` (with --kin 5): the weights and biases of the
+        network are constants inside the rollout, zero taps on the pre-activations receive their cotangents, and ONE product
+        per layer over all steps of the window gives dW and db (fast.deferred_grads), as in the policy update."""
+        c = self.cfg
+        if not (c.wm_defer and c.kin == 5):
+            return jax.value_and_grad(self.wm_loss, has_aux=True)(wm, wm_b, w, heights)
+        from . import fast
+
+        B, K = w["target"].shape[:2]
+        taps = [jnp.zeros((K, B, layer["b"].shape[0]), fast.BF16) for layer in wm["net"]]
+        (loss, (e_last, ins)), (g, dt) = jax.value_and_grad(lambda p, t: self.wm_loss(p, wm_b, w, heights, taps=t), argnums=(0, 1), has_aux=True)(wm, taps)
+        return (loss, e_last), {**g, "net": [{**gl, **d} for gl, d in zip(g["net"], fast.deferred_grads(ins, dt))]}
+
+    def pi_lr_now(self, it):
+        """The policy rate at iteration `it`: constant, with --pi_lr_warm a linear ramp over the first policy iterations, with
+        --pi_lr_end below 1 a linear fall to pi_lr x pi_lr_end."""
+        c = self.cfg
+        lr = c.pi_lr
+        if c.pi_lr_warm > 0:
+            lr = lr * jnp.clip((it - c.wm_only_iters + 1).astype(jnp.float32) / c.pi_lr_warm, 0.0, 1.0)
+        if c.pi_lr_end != 1.0:
+            lr = lr * (1.0 + (c.pi_lr_end - 1.0) * jnp.clip((it - c.pi_decay_at).astype(jnp.float32) / max(c.pi_decay_len, 1), 0.0, 1.0))
+        return lr
+
+    def pi_lr_step(self, t):
+        """The layouts (TRACK-INTEGRATE generation 11): the policy rate by the policy update count `t` of the optimizer. The
+        learners do not see the collector's iteration. The one-card loop has made t updates at iteration wm_only_iters +
+        t / pi_updates, so the ramp and the fall have the same place in policy updates as on one card."""
+        c = self.cfg
+        if c.pi_lr_end == 1.0 and c.pi_lr_warm == 0:
+            return c.pi_lr
+        return self.pi_lr_now(c.wm_only_iters + t // max(c.pi_updates, 1))
+
+    def wm_lr_now(self, it):
+        """The world-model rate at iteration `it`: constant, or with --wm_lr_end below 1 a linear fall to wm_lr x wm_lr_end."""
+        c = self.cfg
+        if c.wm_lr_end == 1.0:
+            return c.wm_lr
+        x = jnp.clip((it - c.wm_decay_at).astype(jnp.float32) / max(c.wm_decay_len, 1), 0.0, 1.0)
+        return c.wm_lr * (1.0 + (c.wm_lr_end - 1.0) * x)
 
     def wm_update(self, carry, key):
         """One gradient step of the world model on replayed windows. The statistics are the loss per step and the error at the
         window's last step."""
         c = self.cfg
         w = rb.sample_windows(carry["buf"], key, c.wm_batch, c.wm_window)
-        (loss, e_last), grads = jax.value_and_grad(self.wm_loss, has_aux=True)(carry["wm"], carry["wm_b"], w, carry["env"].world.heights)
+        (loss, e_last), grads = self.wm_vg(carry["wm"], carry["wm_b"], w, carry["env"].world.heights)
         grads, _ = optim.clip_by_global_norm(grads, 1.0)
-        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, c.wm_lr, betas=(0.9, 0.999))
+        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, self.wm_lr_now(carry["it"]), betas=(0.9, c.wm_b2))
         m = w["mask"][:, -1]
         return {**carry, "wm": wm, "opt_wm": opt}, {"wm": loss / c.wm_window, "wm8": (e_last * m).sum() / jnp.maximum(m.sum(), 1)}
 
@@ -319,13 +600,36 @@ class XSoma:
         # statistics: mean return, mean reward per step, and the share of rollouts still alive at the end of the horizon
         return -G.mean(), {"G": G.mean(), "r": (alive_before * r).sum(0).mean() / c.horizon, "surv": alive[-1].mean()}
 
+    def imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights, it=None):
+        """((loss, statistics), gradient) of the policy update: `imagine` with JAX's backward pass, or the fast learner."""
+        if self.cfg.fast:
+            from . import fast
+
+            out, g = fast.imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights)
+        else:
+            out, g = jax.value_and_grad(self.imagine, has_aux=True)(pi, wm, wm_b, start, keys, scale, heights)
+        if self.cfg.pi_sym:  # the gradient on the mirror-tied set
+            from . import sym
+
+            gp, n = sym.proj(g, self.sym["pi"]), self.cfg.pi_sym_until
+            g = gp if n <= 0 or it is None else jax.tree.map(lambda x, y: jnp.where(it < n, x, y), gp, g)  # tied below iteration n
+        return out, g
+
+    def ema_decay(self, t):
+        """The decay of the policy average after t accepted policy updates: pi_ema, or with pi_ema_warm = K > 0 the smaller of
+        pi_ema and (1 + t) / (K + t) (a warm-up: the average follows a young policy closely and reaches pi_ema's span later)."""
+        c = self.cfg
+        if c.pi_ema_warm <= 0:
+            return c.pi_ema
+        tf = t.astype(jnp.float32)
+        return jnp.minimum(c.pi_ema, (1.0 + tf) / (c.pi_ema_warm + tf))
+
     def policy_update(self, carry, start, key):
         """One gradient step of the policy through imagination. The step is skipped when the gradient norm is not finite or
         exceeds `pi_gn_gate` times its running average."""
         c = self.cfg
         env = carry["env"]
-        (_, aux), grads = jax.value_and_grad(self.imagine, has_aux=True)(carry["pi"], carry["wm"], carry["wm_b"], start, jax.random.split(key, c.horizon),
-                                                                         env.scale, env.world.heights)  # fmt: skip
+        (_, aux), grads = self.imagine_grad(carry["pi"], carry["wm"], carry["wm_b"], start, jax.random.split(key, c.horizon), env.scale, env.world.heights, it=carry["it"])
         grads, gn = optim.clip_by_global_norm(grads, c.pi_clip)  # gn is the norm before clipping
         finite = jnp.isfinite(gn)
         first = carry["gn_ema"] <= 0
@@ -333,9 +637,9 @@ class XSoma:
         # the average follows accepted steps and grows by 1 % after a skipped one, so that a lasting rise is accepted in the end
         gn_ema = jnp.where(ok, jnp.where(first, gn, 0.98 * carry["gn_ema"] + 0.02 * gn), 1.01 * carry["gn_ema"])
         grads = jax.tree.map(lambda g: jnp.where(ok, g, 0.0), grads)
-        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, c.pi_lr, betas=(0.9, 0.95), ok=ok)
+        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, self.pi_lr_now(carry["it"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok)
         # the averaged policy is a copy of the policy at the first policy update, then follows it as an exponential moving average
-        avg = optim.ema(carry["avg"], pi, c.pi_ema, carry["it"] == c.wm_only_iters)
+        avg = optim.ema(carry["avg"], pi, self.ema_decay(opt_pi["t"]), carry["it"] == c.wm_only_iters)
         stats = {**aux, "gn": gn, "gn_gated": (finite & ~ok).astype(jnp.float32)}
         return {"pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}, stats
 
@@ -345,7 +649,7 @@ class XSoma:
         key, k_c = jax.random.split(carry["key"])
         carry, st = jax.lax.scan(self.collect_step, {**carry, "key": key}, jax.random.split(k_c, self.cfg.env_steps))
         summed = ("done", "terminated", "len_sum", "rew_sums", "pushes", "diverged")
-        return carry, {k: (v.sum(0) if k in summed else v.mean(0)) for k, v in st.items()}
+        return self.ring_out("collect", carry, {k: (v.sum(0) if k in summed else v.mean(0)) for k, v in st.items()}, carry["it"])
 
     def wm_iter(self, carry):
         """wm_batches world-model fits, and the gate that keeps the policy from training on a model whose loss jumped."""
@@ -357,7 +661,7 @@ class XSoma:
         healthy = first | (c.wm_gate <= 0) | (wm_now < c.wm_gate * carry["wm_ema"])
         # as for the gradient gate: the average grows by 0.5 % after an unhealthy iteration, so a lasting rise gets through
         wm_ema = jnp.where(healthy, jnp.where(first, wm_now, 0.98 * carry["wm_ema"] + 0.02 * wm_now), 1.005 * carry["wm_ema"])
-        return {**carry, "wm_ema": wm_ema, "wm_ok": healthy}, {"wm": wm_now, "wm8": wstats["wm8"][-1]}
+        return self.ring_out("wm", {**carry, "wm_ema": wm_ema, "wm_ok": healthy}, {"wm": wm_now, "wm8": wstats["wm8"][-1]}, carry["it"])
 
     def pi_iter(self, carry):
         """pi_updates policy updates (after wm_only_iters iterations, while the world model is healthy)."""
@@ -370,6 +674,12 @@ class XSoma:
             return self.policy_update({**carry, **sub}, self.sample_starts(carry["buf"], k_s), k_u)
 
         def do(sub):
+            if c.flat:  # the updates one after the other, no loop around them
+                ks, sts = jax.random.split(k_p, c.pi_updates), []
+                for i in range(c.pi_updates):
+                    sub, st = one(sub, ks[i])
+                    sts.append(st)
+                return sub, {k: jnp.mean(jnp.stack([s[k] for s in sts])) for k in sts[0]}
             sub, st = jax.lax.scan(one, sub, jax.random.split(k_p, c.pi_updates))
             return sub, jax.tree.map(jnp.mean, st)
 
@@ -377,21 +687,43 @@ class XSoma:
             return sub, {k: jnp.zeros((), jnp.float32) for k in ("G", "r", "surv", "gn", "gn_gated")}
 
         active = carry["it"] >= c.wm_only_iters
-        sub, pstats = jax.lax.cond(active & carry["wm_ok"], do, skip, {k: carry[k] for k in names})
-        return {**carry, **sub, "key": key, "it": carry["it"] + 1}, {**pstats, "wm_gated": (active & ~carry["wm_ok"]).astype(jnp.float32)}
+        sub0 = {k: carry[k] for k in names}
+        if c.flat:  # no branch: the updates always run, a skipped iteration keeps the old state and reports zeros
+            on = active & carry["wm_ok"]
+            new, st = do(sub0)
+            sub = jax.tree.map(lambda a, b: jnp.where(on, a, b), new, sub0)
+            pstats = {k: jnp.where(on, v, 0.0).astype(jnp.float32) for k, v in st.items()}
+        else:
+            sub, pstats = jax.lax.cond(active & carry["wm_ok"], do, skip, sub0)
+        out = {**carry, **sub, "key": key, "it": carry["it"] + 1}
+        return self.ring_out("pi", out, {**pstats, "wm_gated": (active & ~carry["wm_ok"]).astype(jnp.float32)}, carry["it"])
+
+    def pi_idle(self, carry):
+        """pi_iter for an iteration that cannot update the policy (before wm_only_iters): the key and the iteration counter
+        advance as in pi_iter and the statistics are zeros. `--flat 1` starts it instead of the policy program."""
+        key, _ = jax.random.split(carry["key"])
+        zeros = {k: jnp.zeros((), jnp.float32) for k in ("G", "r", "surv", "gn", "gn_gated", "wm_gated")}
+        return self.ring_out("pi", {**carry, "key": key, "it": carry["it"] + 1}, zeros, carry["it"])
 
     def compile_programs(self, carry):
         """Compile the programs of an iteration ahead of time: collection, world-model fits and policy updates (each updates the
         carry in place, by donation), plus the world-model check, which leaves the carry intact. Lowering (tracing) holds Python's
         GIL, so the programs are lowered one after the other; XLA's compile step releases it, so they compile in parallel threads
         and the start-up waits for the largest program, not for their sum."""
-        lowered = {"collect": jax.jit(self.collect_iter, donate_argnums=(0,)).lower(carry),
-                   "wm": jax.jit(self.wm_iter, donate_argnums=(0,)).lower(carry),
-                   "pi": jax.jit(self.pi_iter, donate_argnums=(0,)).lower(carry)}  # fmt: skip
+        wrap = {}
+        idle = (("pi_idle", self.pi_idle),) if self.cfg.flat else ()
+        if self.cfg.lite:
+            lowered, wrap = lower_lite(self, carry, (("pi", self.pi_iter),) + idle)
+        else:
+            lowered = {"collect": jax.jit(self.collect_iter, donate_argnums=(0,)).lower(carry),
+                       "wm": jax.jit(self.wm_iter, donate_argnums=(0,)).lower(carry),
+                       "pi": jax.jit(self.pi_iter, donate_argnums=(0,)).lower(carry),
+                       **{k: jax.jit(fn, donate_argnums=(0,)).lower(carry) for k, fn in idle}}  # fmt: skip
         if self.cfg.wm_eval:
             lowered["wm_eval"] = jax.jit(lambda cr: self.wm_eval(cr, jax.random.fold_in(cr["key"], 3))).lower(carry)
         with ThreadPoolExecutor(len(lowered)) as ex:
-            return dict(zip(lowered, ex.map(lambda low: low.compile(), lowered.values())))
+            progs = dict(zip(lowered, ex.map(lambda low: low.compile(), lowered.values())))
+        return {k: wrap[k](v) if k in wrap else v for k, v in progs.items()}
 
 
 def save_ckpt(path, pi_avg, pi_live, meta):
@@ -410,10 +742,32 @@ def save_ckpt(path, pi_avg, pi_live, meta):
 
 def parse(argv=None) -> Config:
     """The Config given by the command-line flags, `--field value` for every field."""
-    p = argparse.ArgumentParser(description="Train XSoma on Holosoma's G1 velocity-tracking task.")
+    p = argparse.ArgumentParser(description="Train XSoma on Holosoma's G1 velocity-tracking task.", allow_abbrev=False)
     for f in dataclasses.fields(Config):
         p.add_argument(f"--{f.name}", type=type(f.default), default=f.default)
     return Config(**vars(p.parse_args(argv)))
+
+
+def jaxlib_at_least(major, minor):
+    """True when the installed jaxlib is at least major.minor (read from the package metadata)."""
+    try:
+        from importlib.metadata import version
+
+        v = version("jaxlib").split(".")
+        return (int(v[0]), int(v[1])) >= (major, minor)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def lib_start():
+    """Library start-up, before the build, the compilation and the clock: one 64 x 64 matrix product per card in fp32 and in
+    bf16. The first product of a process loads the BLAS libraries and makes the handle of the card. Without this step the first
+    training program that holds a product pays for it inside the clock (three L40S cards: the first call of the world-model
+    program took 2.62 s, every other first call 0.06 s or less). No training program runs here and no training data is read."""
+    t = time.time()
+    f = jax.jit(lambda a: (a @ a, a.astype(jnp.bfloat16) @ a.astype(jnp.bfloat16)))
+    jax.block_until_ready([f(jax.device_put(np.eye(64, dtype=np.float32), d)) for d in jax.devices()])
+    print(f"[xsoma-clock] library start-up: one 64 x 64 product per card (fp32 and bf16) at the process start, {time.time() - t:.2f} s", flush=True)
 
 
 def main(argv=None):
@@ -421,8 +775,14 @@ def main(argv=None):
     t_launch = time.time()  # the wall clock of a comparison counts from here (start-up and compilation included)
     cfg = parse(argv)
     flags = [f for f in cfg.xla_flags.split(",") if f.startswith("--")]
+    if jaxlib_at_least(0, 12) and "horizontal_fusion" not in cfg.xla_flags + os.environ.get("XLA_FLAGS", ""):
+        # jaxlib 0.12 can fuse independent small kernels side by side (x1.06 for xsoma on an H200). jaxlib 0.7.2 stops on the
+        # unknown flag, so it is added only here. Switch it off with --xla_gpu_experimental_enable_horizontal_fusion=false.
+        flags.append("--xla_gpu_experimental_enable_horizontal_fusion=true")
     if flags:  # XLA reads XLA_FLAGS when its backend starts, so they are set before XSoma(cfg) first uses the GPU
         os.environ["XLA_FLAGS"] = " ".join([os.environ.get("XLA_FLAGS", "")] + flags).strip()
+    if cfg.lib_start:
+        lib_start()
     os.makedirs(os.path.join(cfg.log_dir, "ckpt"), exist_ok=True)
     with open(os.path.join(cfg.log_dir, "config.json"), "w") as f:
         json.dump(dataclasses.asdict(cfg), f, indent=1)
@@ -441,20 +801,66 @@ def main(argv=None):
     gc.collect()
     gc.freeze()  # Python's generation-2 collections would otherwise stall the host loop
     logf = open(os.path.join(cfg.log_dir, "log.jsonl"), "a", buffering=1)
+    pack_stats = jax.jit(lambda leaves: jnp.concatenate([jnp.ravel(x).astype(jnp.float32) for x in leaves]))
+    if cfg.prime > 0:  # the first calls of every program before the clock, on a state that is dropped (see Config.prime)
+        t_p, first = time.time(), {}
+        c2 = carry
+
+        def call(name, c2):
+            t_1 = time.perf_counter()
+            c2, _ = progs[name](c2)
+            if name not in first:  # the first call of a program, waited for: what the clock would have paid
+                jax.block_until_ready(c2["it"])
+                first[name] = time.perf_counter() - t_1
+            return c2
+
+        for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):
+            c2 = call("collect", c2)
+        for i in range(cfg.prime):
+            c2 = call("collect", c2)
+            c2 = call("wm", c2)
+            c2 = call("pi_idle" if cfg.flat and i < cfg.prime // 2 else "pi", c2)
+        t_1 = time.perf_counter()
+        if cfg.ring:
+            np.asarray(c2["ring"])
+        if cfg.wm_eval:
+            jax.device_get(progs["wm_eval"](c2))
+        [np.asarray(v) for layers in (c2["avg"], c2["pi"]) for layer in layers for v in layer.values()]  # as save_ckpt
+        jax.block_until_ready(c2["it"])
+        first["log_line"] = time.perf_counter() - t_1
+        xs.sim.mx = c2["env"].world.model  # the programs take the simulator's model arrays by donation: hand them back
+        del c2
+        carry = xs.init(jax.random.PRNGKey(cfg.seed))
+        jax.block_until_ready(carry["pi"])
+        print(f"[xsoma] --prime {cfg.prime}: {time.time() - t_p:.2f} s before the training clock, first calls "
+              + " ".join(f"{k} {1e3 * v:.0f} ms" for k, v in first.items()), flush=True)
     t0 = time.time()  # the training clock: compilation is over, the warm-up counts
     for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):  # warm-up collection, rounded up to whole iterations
         carry, _ = progs["collect"](carry)
     # time of the last checkpoint, checkpoint counter, and training time and env steps at the previous log line (for the speed)
     last_ckpt, n_ckpt, prev_s, prev_env = 0.0, 0, 0.0, 0.0
+    n_it = 0  # iterations started (the host's copy of carry["it"])
     while True:
         cs, ls = [], []  # per-iteration statistics of the collection program and of the world-model and policy programs
         for _ in range(cfg.log_every):  # dispatched asynchronously; the host waits only for the statistics below
             carry, cstats = progs["collect"](carry)
             carry, wstats = progs["wm"](carry)
-            carry, pstats = progs["pi"](carry)
-            cs.append(cstats)
-            ls.append({**wstats, **pstats})
-        cs, ls, ev = jax.device_get((cs, ls, progs["wm_eval"](carry) if cfg.wm_eval else {}))
+            carry, pstats = progs["pi_idle" if cfg.flat and n_it < cfg.wm_only_iters else "pi"](carry)
+            n_it += 1
+            if not cfg.ring:
+                cs.append(cstats)
+                ls.append({**wstats, **pstats})
+        if cfg.ring:  # the same values from the ring in the training state: one transfer, and no array kept alive per iteration
+            rows = ring_rows(xs, np.asarray(carry["ring"]))
+            cs, ls = [r["collect"] for r in rows], [{**r["wm"], **r["pi"]} for r in rows]
+            ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
+        elif cfg.one_fetch:  # the same values through one packed array instead of one transfer per statistic
+            leaves, tdef = jax.tree.flatten((cs, ls))
+            flat, at = np.asarray(pack_stats(leaves)), np.cumsum([0] + [x.size for x in leaves])
+            cs, ls = jax.tree.unflatten(tdef, [flat[i:j].reshape(x.shape) for x, i, j in zip(leaves, at[:-1], at[1:])])
+            ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
+        else:
+            cs, ls, ev = jax.device_get((cs, ls, progs["wm_eval"](carry) if cfg.wm_eval else {}))
         n_done = max(sum(float(x["done"]) for x in cs), 1.0)
         rew = np.sum([x["rew_sums"] for x in cs], 0) / n_done
         stats = {"ep_len": sum(float(x["len_sum"]) for x in cs) / n_done, "done": n_done,
