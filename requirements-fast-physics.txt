@@ -1,6 +1,6 @@
-# The fastest stack for xsoma measured by the xm campaign on 2026-12-09 / 12-10 (Python 3.12, Linux x86_64): jax 0.12.1 AND the
-# physics release 4.1.0 (MuJoCo, MJX, mujoco-warp) with warp-lang 1.20.0. requirements.txt stays the stack behind the published results.
-# The physics release changes here: policies were cross-scored between the two releases (same scores within the repeat spread).
+# Optional newer JAX + MuJoCo 4.1.0 stack for MuJoCo Warp runs (Python 3.12, Linux x86_64, warp-lang 1.20.0).
+# Note: --form best1..best4 (NablaEngine 1.0.5) uses requirements.txt via tools/fast_env.sh.
+# requirements.txt stays the pinned stack behind the evaluator and v1 results.
 # Install: uv venv --python 3.12 && uv pip install -r requirements-fast-physics.txt
 jax==0.12.1
 jaxlib==0.12.1

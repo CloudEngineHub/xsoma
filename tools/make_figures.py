@@ -26,44 +26,59 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.patches import PathPatch  # noqa: E402
 from matplotlib.path import Path  # noqa: E402
+from matplotlib.transforms import blended_transform_factory  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-METHODS = ("xsoma_4gpu", "xsoma_3gpu", "xsoma_2gpu", "xsoma", "fast_sac", "ppo")  # results/<method>/, those present
-LABEL = {"xsoma_4gpu": "XSoma, 4 GPUs", "xsoma_3gpu": "XSoma, 3 GPUs", "xsoma_2gpu": "XSoma, 2 GPUs", "xsoma": "XSoma",
-         "fast_sac": "Holosoma FastSAC", "ppo": "Holosoma PPO"}
-GPUS = {"xsoma_4gpu": 4, "xsoma_3gpu": 3, "xsoma_2gpu": 2}  # GPUs per run, 1 unless listed
-# Every method's runs cover the 15 minutes shown, with a checkpoint about every 15 s. Longer runs answer what lies beyond:
-# FastSAC's whole 50-minute schedule (its tracking at the end) and PPO's first hour (it does not reach the target in it).
+METHODS_V1 = ("xsoma_4gpu", "xsoma_3gpu", "xsoma_2gpu", "xsoma", "fast_sac", "ppo")
+METHODS_V2 = ("xsoma_v2_4gpu", "xsoma_v2_3gpu", "xsoma_v2_2gpu", "xsoma_v2_1gpu", "xsoma_4gpu", "xsoma", "fast_sac", "ppo")
+V2_LONG = {"xsoma_v2_4gpu": "xsoma_v2_4gpu_15m", "xsoma_v2_3gpu": "xsoma_v2_3gpu_15m",
+           "xsoma_v2_2gpu": "xsoma_v2_2gpu_15m", "xsoma_v2_1gpu": "xsoma_v2_1gpu_15m"}
+EXTRA_LOAD = ("xsoma_v2_4gpu_primed", "xsoma_v2_3gpu_primed", "xsoma_v2_1gpu_primed",
+              "xsoma_v1_4gpu_fine", "xsoma_v1_1gpu_fine")
+LABEL = {
+    "xsoma_v2_4gpu": "XSoma v2, 4 GPUs", "xsoma_v2_3gpu": "XSoma v2, 3 GPUs",
+    "xsoma_v2_2gpu": "XSoma v2, 2 GPUs", "xsoma_v2_1gpu": "XSoma v2, 1 GPU",
+    "xsoma_v2_4gpu_15m": "XSoma v2, 4 GPUs", "xsoma_v2_3gpu_15m": "XSoma v2, 3 GPUs",
+    "xsoma_v2_2gpu_15m": "XSoma v2, 2 GPUs", "xsoma_v2_1gpu_15m": "XSoma v2, 1 GPU",
+    "xsoma_4gpu": "XSoma, 4 GPUs", "xsoma_3gpu": "XSoma, 3 GPUs", "xsoma_2gpu": "XSoma, 2 GPUs", "xsoma": "XSoma",
+    "fast_sac": "Holosoma FastSAC", "ppo": "Holosoma PPO",
+}
+GPUS = {"xsoma_4gpu": 4, "xsoma_3gpu": 3, "xsoma_2gpu": 2,
+        "xsoma_v2_4gpu": 4, "xsoma_v2_3gpu": 3, "xsoma_v2_2gpu": 2, "xsoma_v2_1gpu": 1,
+        "xsoma_v2_4gpu_15m": 4, "xsoma_v2_3gpu_15m": 3, "xsoma_v2_2gpu_15m": 2, "xsoma_v2_1gpu_15m": 1}
 LONG = {"fast_sac": "fast_sac_full", "ppo": "ppo_full"}
 TARGET = {"rew_tracking_lin_vel": 0.95, "rew_tracking_ang_vel": 0.8}
-STEPS_PER = {"xsoma_4gpu": 1, "xsoma_3gpu": 1, "xsoma_2gpu": 1, "xsoma": 1, "fast_sac": 4096, "fast_sac_full": 4096, "ppo": 24 * 4096,
-             "ppo_full": 24 * 4096}  # env steps per unit of a record's "steps" (Holosoma: iterations)
+STEPS_PER = {
+    "xsoma_4gpu": 1, "xsoma_3gpu": 1, "xsoma_2gpu": 1, "xsoma": 1,
+    "xsoma_v2_4gpu": 1, "xsoma_v2_3gpu": 1, "xsoma_v2_2gpu": 1, "xsoma_v2_1gpu": 1,
+    "xsoma_v2_4gpu_15m": 1, "xsoma_v2_3gpu_15m": 1, "xsoma_v2_2gpu_15m": 1, "xsoma_v2_1gpu_15m": 1,
+    "xsoma_v2_4gpu_primed": 1, "xsoma_v2_3gpu_primed": 1, "xsoma_v2_1gpu_primed": 1,
+    "xsoma_v1_4gpu_fine": 1, "xsoma_v1_1gpu_fine": 1,
+    "fast_sac": 4096, "fast_sac_full": 4096, "ppo": 24 * 4096, "ppo_full": 24 * 4096,
+}
 HELD = 3
 BUDGET = 15.0  # minutes shown: every method's comparison is decided within them
 METRICS = (("rew_tracking_lin_vel", "Velocity tracking", "Holosoma's Episode/rew_tracking_lin_vel (max 2.0); dashed: the target", 0.95),
            ("err_v", "Velocity error", "m/s, mean |command - velocity| while upright", None),
            ("success", "Episodes without a fall", "share of 2048 episodes of 20 s", None))  # fmt: skip
-# XMimic's release palette: XSoma in teal, one shade per GPU count (light theme: 1 GPU light to 4 GPUs dark; dark theme the
-# other way round, so more GPUs always stand out more), the baselines in grays outside the teal ramp's lightness range, so
-# every gray and teal stay apart under color blindness too (checked with OKLab differences of simulated protan, deutan and
-# tritan vision); ink on white (dark: GitHub's background). The combined paper's figures use the light theme's colors.
 THEMES = {
     "light": dict(surface="#ffffff", ink="#1d1d1f", ink2="#48484e", muted="#8e8e93", grid="#e5e5ea", axis="#c7c7cc",
-                  xsoma="#0db3c1", xsoma_2gpu="#009aa8", xsoma_3gpu="#00818f", xsoma_4gpu="#006977", fast_sac="#3d3d40", ppo="#c3c3c8"),
+                  xsoma="#0db3c1", xsoma_2gpu="#009aa8", xsoma_3gpu="#00818f", xsoma_4gpu="#006977",
+                  xsoma_v2_1gpu="#0db3c1", xsoma_v2_2gpu="#009aa8", xsoma_v2_3gpu="#00818f", xsoma_v2_4gpu="#006977",
+                  xsoma_v2_1gpu_15m="#0db3c1", xsoma_v2_2gpu_15m="#009aa8", xsoma_v2_3gpu_15m="#00818f", xsoma_v2_4gpu_15m="#006977",
+                  v1_1gpu="#8aaab0", v1_4gpu="#4c7078", fast_sac="#3d3d40", ppo="#c3c3c8"),
     "dark": dict(surface="#0d1117", ink="#f0f6fc", ink2="#c9d1d9", muted="#8b949e", grid="#21262d", axis="#30363d",
-                 xsoma="#008492", xsoma_2gpu="#009aa8", xsoma_3gpu="#00b0be", xsoma_4gpu="#36c6d4", fast_sac="#f1f1f6", ppo="#525256"),
+                 xsoma="#008492", xsoma_2gpu="#009aa8", xsoma_3gpu="#00b0be", xsoma_4gpu="#36c6d4",
+                 xsoma_v2_1gpu="#008492", xsoma_v2_2gpu="#009aa8", xsoma_v2_3gpu="#00b0be", xsoma_v2_4gpu="#36c6d4",
+                 xsoma_v2_1gpu_15m="#008492", xsoma_v2_2gpu_15m="#009aa8", xsoma_v2_3gpu_15m="#00b0be", xsoma_v2_4gpu_15m="#36c6d4",
+                 v1_1gpu="#526d73", v1_4gpu="#88a8b0", fast_sac="#f1f1f6", ppo="#525256"),
 }  # fmt: skip
 FONT = ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]
 
 
 # ---------------------------------------------------------------- data
 def training_seconds(run, rows):
-    """Each checkpoint's training time (s), start-up and one-time compilation excluded.
-
-    XSoma compiles before its training clock starts: its log.jsonl records both clocks, so the training time is the
-    checkpoint's time since launch minus the start-up. Holosoma compiles (torch.compile, CUDA graphs) inside its training
-    loop: train_log.csv holds the time it logs since its loop started ("Total time") per logged iteration, and the first
-    logged interval's excess over the steady pace, its one-time compilation, is removed."""
+    """Each checkpoint's training time (s), start-up and one-time compilation excluded."""
     if all("train_s" in r for r in rows):  # recorded with the checkpoint
         return [r["train_s"] for r in rows]
     if os.path.exists(os.path.join(run, "log.jsonl")):
@@ -77,31 +92,57 @@ def training_seconds(run, rows):
     return [r["wall_s"] for r in rows]  # no log: time since launch
 
 
-CURVE_ORDER = ("fast_sac", "ppo", "xsoma", "xsoma_2gpu", "xsoma_3gpu", "xsoma_4gpu")
+CURVE_ORDER_V1 = ("fast_sac", "ppo", "xsoma", "xsoma_2gpu", "xsoma_3gpu", "xsoma_4gpu")
+CURVE_ORDER_V2 = ("fast_sac", "ppo", "xsoma", "xsoma_4gpu", "xsoma_v2_1gpu_15m", "xsoma_v2_3gpu_15m", "xsoma_v2_4gpu_15m")
 
 
-def spread(times):
-    """The range of the runs' times, or "every run" when they agree at two decimals (all passed at the same checkpoint)."""
-    lo, hi = f"{min(times):.2f}", f"{max(times):.2f}"
+def color_of(m, t, has_v2=False):
+    if has_v2 and m == "xsoma":
+        return t["v1_1gpu"]
+    if has_v2 and m == "xsoma_4gpu":
+        return t["v1_4gpu"]
+    return t[m]
+
+
+def spread(times, in_sec=False):
+    """The range of the runs' times, or "every run" when they agree."""
+    if in_sec:
+        fmt = ".2f" if max(times) * 60 < 5.0 else ".1f"
+        lo, hi = f"{min(times) * 60:{fmt}}", f"{max(times) * 60:{fmt}}"
+    else:
+        lo, hi = f"{min(times):.2f}", f"{max(times):.2f}"
     return "every run" if lo == hi else f"{lo}–{hi}"
 
 
+def fmt_time(minutes, has_v2=False):
+    if has_v2 and minutes < 1.0:
+        sec = minutes * 60.0
+        if sec < 5.0:
+            return f"{sec:.2f} s"
+        return f"{sec:.1f} s" if sec < 20 else f"{sec:.0f} s"
+    return f"{minutes:.2f} min"
+
+
 def never_end(summary, m):
-    """Minutes within which a method that never reached the target was trained: its longer runs where they exist (PPO's hour)
-    and also never reach it, else its own runs."""
     long = summary.get(LONG.get(m))
     return long["end"] if long and not long["held"] else summary[m]["end"]
 
 
-def name(m, present):
-    """A method's label; XSoma on one GPU says so once a multi-GPU XSoma is shown next to it."""
+def name(m, present, has_v2=False):
+    """A method's label; v1 methods say v1 once v2 methods are shown next to them."""
+    if has_v2:
+        if m == "xsoma":
+            return "XSoma v1, 1 GPU"
+        if m == "xsoma_4gpu":
+            return "XSoma v1, 4 GPUs"
     return "XSoma, 1 GPU" if m == "xsoma" and any(GPUS.get(k, 1) > 1 for k in present) else LABEL[m]
 
 
 def load_results(root=os.path.join(ROOT, "results")):
     """{method: [rows of each run, sorted by training time]}."""
     out = {}
-    for m in METHODS + tuple(LONG.values()):
+    all_keys = tuple(dict.fromkeys(METHODS_V1 + METHODS_V2 + tuple(V2_LONG.values()) + tuple(LONG.values()) + EXTRA_LOAD))
+    for m in all_keys:
         runs = []
         for path in sorted(glob.glob(os.path.join(root, m, "*", "eval.jsonl"))):
             rows = [json.loads(line) for line in open(path)]
@@ -181,30 +222,46 @@ def rounded_bar(ax, y, value, height, color, radius_px=4.0):
     """A horizontal bar from 0 with a 4 px rounded data end, square at the baseline."""
     x_per_px = (ax.get_xlim()[1] - ax.get_xlim()[0]) / ax.get_window_extent().width
     y_per_px = (ax.get_ylim()[0] - ax.get_ylim()[1]) / ax.get_window_extent().height
-    rx, ry = min(radius_px * x_per_px, value / 2), radius_px * abs(y_per_px)
+    rx, ry = min(radius_px * x_per_px, value / 2), min(radius_px * abs(y_per_px), height / 2)
     y0, y1 = y - height / 2, y + height / 2
     verts = [(0, y0), (value - rx, y0), (value, y0), (value, y0 + ry), (value, y1 - ry), (value, y1), (value - rx, y1), (0, y1), (0, y0)]
     codes = [Path.MOVETO, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO, Path.CLOSEPOLY]
     ax.add_patch(PathPatch(Path(verts, codes), facecolor=color, edgecolor="none", zorder=2))
 
 
-def learning_curves(results, theme, out):
+def learning_curves(results, theme, out, has_v2=False):
     t = setup(theme)
     fig, axes = plt.subplots(1, 3, figsize=(12.0, 4.0), facecolor=t["surface"])
-    grid = np.linspace(0, BUDGET, 481)
+    # Extra density in first 0.5 min so sub-5s v2 climbs from 0 cleanly
+    grid = np.unique(np.concatenate([np.linspace(0, 0.4, 81), np.linspace(0.4, BUDGET, 441)]))
+    order = CURVE_ORDER_V2 if has_v2 else CURVE_ORDER_V1
+    fast_of = {v: k for k, v in V2_LONG.items()}
     for ax, (key, title, sub, line) in zip(axes, METRICS):
         style_axes(ax, t)
-        for m in CURVE_ORDER:  # the baselines first, then XSoma from 1 to 4 GPUs, the last on top
+        for m in order:  # baselines first, v1 next, v2 on top
             if m not in results:
                 continue
-            v = curve(results[m], key, grid)
+            runs = results[m]
+            # For 15-min v2 runs (first ckpt at 0.25 min), prepend real fine-grid early checkpoints (t < 0.24 min)
+            # so the 0..15s rise starts cleanly at t=0 rather than floating at 0.25 min.
+            if m in fast_of and fast_of[m] in results:
+                f_runs = results[fast_of[m]]
+                stitched = []
+                for idx, long_rows in enumerate(runs):
+                    f_rows = f_runs[idx % len(f_runs)]
+                    t_cut = long_rows[0]["min"] - 1e-4
+                    early = [r for r in f_rows if r["min"] < t_cut]
+                    stitched.append(early + long_rows)
+                runs = stitched
+            v = curve(runs, key, grid)
             with np.errstate(all="ignore"), warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)  # grid points no run covers
                 mean, lo, hi = np.nanmean(v, 0), np.nanmin(v, 0), np.nanmax(v, 0)
             live = ~np.isnan(v).any(0)  # where every run has data, so the mean never mixes different sets of runs
-            ax.fill_between(grid[live], lo[live], hi[live], color=t[m], alpha=0.12, lw=0, zorder=2)
-            ax.plot(grid[live], mean[live], color=t[m], lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=3,
-                    label=name(m, results))
+            col = color_of(m, t, has_v2=has_v2)
+            ax.fill_between(grid[live], lo[live], hi[live], color=col, alpha=0.12, lw=0, zorder=2)
+            ax.plot(grid[live], mean[live], color=col, lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=3,
+                    label=name(m, results, has_v2=has_v2))
         if line is not None:
             ax.axhline(line, color=t["muted"], lw=1.0, ls=(0, (4, 3)), zorder=1)
         ax.set_xlim(0, BUDGET)
@@ -218,8 +275,8 @@ def learning_curves(results, theme, out):
         if key == "err_v":
             ax.set_ylim(0, 1.2)
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=len(labels), frameon=False, fontsize=10, labelcolor=t["ink"], bbox_to_anchor=(0.5, 0.0),
-               columnspacing=2.2, handlelength=2.0)  # fmt: skip
+    fig.legend(handles, labels, loc="lower center", ncol=len(labels), frameon=False, fontsize=9.5, labelcolor=t["ink"], bbox_to_anchor=(0.5, 0.0),
+               columnspacing=1.8, handlelength=1.8)  # fmt: skip
     fig.text(0.008, 0.965, "Learning curves on H100 GPUs", ha="left", va="center", color=t["ink"], fontsize=13.5, fontweight="bold")
     fig.text(0.008, 0.905, "deterministic evaluation of every checkpoint; line: mean over runs, band: min to max", ha="left", va="center",
              color=t["ink2"], fontsize=10)  # fmt: skip
@@ -228,59 +285,121 @@ def learning_curves(results, theme, out):
     plt.close(fig)
 
 
-def time_to_target_figure(summary, theme, out):
+def time_to_target_figure(summary, theme, out, has_v2=False):
     t = setup(theme)
-    keys = [m for m in METHODS if m in summary]
+    methods = METHODS_V2 if has_v2 else METHODS_V1
+    keys = [m for m in methods if m in summary]
     n = len(keys)
     times = [x for m in keys for x in summary[m]["held"]]
-    top = max(BUDGET, 5 * np.ceil((max(times, default=10.0) + 3) / 5))  # room for the label right of the last run
-    fig_h = 1.3 + 0.62 * n
+    top = max(11.5, float(np.ceil(max(times, default=10.0) + 0.8))) if has_v2 else max(BUDGET, 5 * np.ceil((max(times, default=10.0) + 3) / 5))
+    fig_h = 1.3 + (0.48 if has_v2 else 0.62) * n
     fig = plt.figure(figsize=(9.0, fig_h), facecolor=t["surface"])
-    ax = fig.add_axes((0.22, 0.45 / fig_h, 0.62, (fig_h - 1.2) / fig_h))
+    left_in = 2.05 if has_v2 else 1.98
+    right_in = 2.05 if has_v2 else 1.44
+    left, right = left_in / 9.0, right_in / 9.0
+    bottom, top_m = 0.58 / fig_h, 0.98 / fig_h
+    ax = fig.add_axes((left, bottom, 1 - left - right, 1 - bottom - top_m))
     style_axes(ax, t, grid_axis="x")
     ax.set_xlim(0, top)
-    ax.set_ylim(n - 0.4, -0.6)
+    ax.set_ylim(n - 0.5, -0.5)
     fig.canvas.draw()
+    col_tr = blended_transform_factory(ax.transAxes, ax.transData)
+    axw = (1 - left - right) * 9.0
+    x_mean, x_speed = 1 + 0.17 / axw, 1 + 1.15 / axw
+    ref = float(np.mean(summary["fast_sac"]["held"])) if summary.get("fast_sac", {}).get("held") else None
     for i, m in enumerate(keys):
         s = summary[m]
+        c = color_of(m, t, has_v2=has_v2)
         runs = f"{s['runs']} run" + ("s" if s["runs"] > 1 else "")
         if s["held"]:
             mean = float(np.mean(s["held"]))
-            rounded_bar(ax, i, mean, 0.5, t[m])
-            ax.scatter(s["held"], [i] * len(s["held"]), s=34, facecolor=t[m], edgecolors=t["surface"], linewidths=2.0, zorder=3)
-            label = f"{mean:.2f} min" + (f"   ({len(s['held'])} of {runs})" if len(s["held"]) < s["runs"] else "")
-            ax.text(max(s["held"]) + top * 0.02, i, label, va="center", ha="left", color=t["ink"], fontsize=10.5)
+            bar_w = max(mean, top * 0.008) if has_v2 else mean
+            rounded_bar(ax, i, bar_w, 0.52 if has_v2 else 0.5, c)
+            ax.scatter(s["held"], [i] * len(s["held"]), s=26 if has_v2 else 34,
+                       facecolor=t["surface"] if has_v2 else c, edgecolors=t["ink"] if has_v2 else t["surface"],
+                       linewidths=1.2 if has_v2 else 2.0, zorder=3)
+            if has_v2:
+                ax.text(x_mean, i, fmt_time(mean, has_v2=True), transform=col_tr, va="center", ha="left",
+                        color=t["ink"], fontsize=11, fontweight="bold", clip_on=False)
+                if ref:
+                    sp = ref / mean
+                    sp_txt = f"{sp:.0f}×" if sp >= 50 else (f"{sp:.1f}×" if abs(sp - 1) >= 0.05 else f"{sp:.2f}×")
+                    ax.text(x_speed, i, sp_txt, transform=col_tr, va="center", ha="left", color=t["ink2"], fontsize=11, clip_on=False)
+            else:
+                label = f"{mean:.2f} min" + (f"   ({len(s['held'])} of {runs})" if len(s["held"]) < s["runs"] else "")
+                ax.text(max(s["held"]) + top * 0.02, i, label, va="center", ha="left", color=t["ink"], fontsize=10.5)
         else:
-            ax.text(top * 0.01, i, f"not reached in {5 * round(never_end(summary, m) / 5):.0f} min ({runs})", va="center", ha="left",
+            ax.text(top * 0.015, i, f"not reached in {5 * round(never_end(summary, m) / 5):.0f} min ({runs})", va="center", ha="left",
                     color=t["ink2"], fontsize=10.5)  # fmt: skip
-    ax.set_yticks(range(n), [name(m, keys) for m in keys], color=t["ink"], fontsize=11)
-    ax.set_xticks(np.arange(0, top + 1, 5))
+    if has_v2:
+        ax.text(x_mean, -0.82, "mean", transform=col_tr, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
+        ax.text(x_speed, -0.82, "speedup", transform=col_tr, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
+        # Zoom inset for the sub-minute v2 rows in the open upper-right quadrant
+        v2_keys = [m for m in keys if m.startswith("xsoma_v2_") and summary[m]["held"]]
+        if len(v2_keys) >= 2 and max(max(summary[m]["held"]) for m in v2_keys) * 60.0 < 30.0:
+            inset = ax.inset_axes([0.34, 0.49, 0.63, 0.48])
+            inset.set_facecolor(t["surface"])
+            for spn in inset.spines.values():
+                spn.set_color(t["grid"])
+                spn.set_linewidth(1.0)
+            inset.spines["top"].set_visible(False)
+            inset.spines["right"].set_visible(False)
+            v2_max_s = max(max(summary[m]["held"]) for m in v2_keys) * 60.0
+            inset_top = float(np.ceil((v2_max_s + 0.8) / 2.0) * 2.0)
+            inset.set_xlim(0, inset_top)
+            inset.set_ylim(len(v2_keys) - 0.55, -0.55)
+            inset.grid(axis="x", color=t["grid"], lw=0.8)
+            inset.set_axisbelow(True)
+            fig.canvas.draw()
+            for j, m in enumerate(v2_keys):
+                secs = [x * 60.0 for x in summary[m]["held"]]
+                mean_s = float(np.mean(secs))
+                rounded_bar(inset, j, mean_s, 0.54, color_of(m, t, has_v2=True), radius_px=3.0)
+                inset.scatter(secs, [j] * len(secs), s=24, facecolor=t["surface"], edgecolors=t["ink"], linewidths=1.1, zorder=3)
+            inset.set_yticks(range(len(v2_keys)), [f"{GPUS[m]} GPU" + ("s" if GPUS[m] > 1 else "") for m in v2_keys],
+                             color=t["ink2"], fontsize=8.8)
+            inset.tick_params(axis="both", length=0, colors=t["ink2"], labelsize=8.8)
+            inset.set_xlabel("zoom: XSoma v2 (seconds)", color=t["muted"], fontsize=8.8, labelpad=2)
+    ax.set_yticks(range(n), [name(m, keys, has_v2=has_v2) for m in keys], color=t["ink"], fontsize=11)
+    ax.tick_params(axis="y", pad=8)
+    ax.set_xticks(np.arange(0, top + 0.1, 2 if has_v2 else 5))
     ax.set_xlabel("minutes of training (start-up and compilation excluded)", color=t["ink2"], fontsize=10)
     fig.text(0.012, 1 - 0.30 / fig_h, "Time to Holosoma's FastSAC bar on H100 GPUs", ha="left", va="center", color=t["ink"], fontsize=13.5,
              fontweight="bold")  # fmt: skip
-    fig.text(0.012, 1 - 0.60 / fig_h, "velocity tracking ≥ 0.95 and yaw-rate tracking ≥ 0.8 (Holosoma's nightly test), held for 3 checkpoints; dots: runs",
-             ha="left", va="center", color=t["ink2"], fontsize=10)  # fmt: skip
+    sub = ("velocity tracking ≥ 0.95 and yaw ≥ 0.8 held ×3 (v2 on fine checkpoint grid, v1 & baselines on 15 s grid); dots: runs"
+           if has_v2 else
+           "velocity tracking ≥ 0.95 and yaw-rate tracking ≥ 0.8 (Holosoma's nightly test), held for 3 checkpoints; dots: runs")
+    fig.text(0.012, 1 - 0.58 / fig_h, sub, ha="left", va="center", color=t["ink2"], fontsize=9.8 if has_v2 else 10)
     fig.savefig(os.path.join(out, f"time_to_target{'_dark' if theme == 'dark' else ''}.png"), dpi=200, facecolor=t["surface"])
     plt.close(fig)
 
 
-def table(summary):
+def table(summary, has_v2=False):
     ref = float(np.mean(summary["fast_sac"]["held"])) if summary.get("fast_sac", {}).get("held") else None
-    lines = [f"| method | runs | time to target (min) | speedup | env steps to target | after {BUDGET:.0f} min: velocity error, falls |",
+    methods = METHODS_V2 if has_v2 else METHODS_V1
+    unit = "s" if has_v2 else "min"
+    lines = [f"| method | runs | time to target ({unit}) | speedup | env steps to target | after {BUDGET:.0f} min: velocity error, falls |",
              "|---|---|---|---|---|---|"]  # fmt: skip
-    for m in METHODS:
+    for m in methods:
         if m not in summary:
             continue
         s = summary[m]
         if s["held"]:
-            tt = f"{np.mean(s['held']):.2f} ({spread(s['held'])})" if len(s["held"]) > 1 else f"{s['held'][0]:.2f}"
+            if has_v2:
+                mean_s = np.mean(s["held"]) * 60
+                fmt = ".2f" if mean_s < 5.0 else ".1f"
+                tt = f"{mean_s:{fmt}} ({spread(s['held'], in_sec=True)})" if len(s["held"]) > 1 else f"{s['held'][0] * 60:{fmt}}"
+            else:
+                tt = f"{np.mean(s['held']):.2f} ({spread(s['held'])})" if len(s["held"]) > 1 else f"{s['held'][0]:.2f}"
             tt += f", {len(s['held'])} of {s['runs']} runs" if len(s["held"]) < s["runs"] else ""
         else:
-            tt = f"not within {5 * round(never_end(summary, m) / 5):.0f}"  # the run length
-        sp = f"{ref / np.mean(s['held']):.1f}×" if ref and s["held"] and len(s["held"]) == s["runs"] else "–"
-        st = f"{np.mean(s['steps']) / 1e6:.0f} M" if s["steps"] else "–"
-        at = f"{s[f'err_v@{BUDGET}']:.2f} m/s, {100 * (1 - s[f'success@{BUDGET}']):.1f} %" if f"err_v@{BUDGET}" in s else "–"
-        lines.append(f"| {name(m, summary)} | {s['runs']} | {tt} | {sp} | {st} | {at} |")
+            tt = f"not within {5 * round(never_end(summary, m) / 5):.0f} min"
+        sp_val = ref / np.mean(s["held"]) if ref and s["held"] and len(s["held"]) == s["runs"] else None
+        sp = (f"{sp_val:.0f}×" if sp_val >= 50 else f"{sp_val:.1f}×") if sp_val else "–"
+        st = f"{np.mean(s['steps']) / 1e6:.2f} M" if (has_v2 and s["steps"] and np.mean(s["steps"]) < 1e6) else (f"{np.mean(s['steps']) / 1e6:.1f} M" if (has_v2 and s["steps"]) else (f"{np.mean(s['steps']) / 1e6:.0f} M" if s["steps"] else "–"))
+        s15 = summary.get(V2_LONG.get(m, ""), s)
+        at = f"{s15[f'err_v@{BUDGET}']:.2f} m/s, {100 * (1 - s15[f'success@{BUDGET}']):.1f} %" if f"err_v@{BUDGET}" in s15 else "–"
+        lines.append(f"| {name(m, summary, has_v2=has_v2)} | {s['runs']} | {tt} | {sp} | {st} | {at} |")
     return "\n".join(lines)
 
 
@@ -320,10 +439,11 @@ def main():
     os.makedirs(a.figures, exist_ok=True)
     results = load_results(a.results)
     summary = summarize(results)
+    has_v2 = any(m.startswith("xsoma_v2_") for m in results)
     for theme in ("light", "dark"):
-        learning_curves(results, theme, a.figures)
-        time_to_target_figure(summary, theme, a.figures)
-    print(table(summary))
+        learning_curves(results, theme, a.figures, has_v2=has_v2)
+        time_to_target_figure(summary, theme, a.figures, has_v2=has_v2)
+    print(table(summary, has_v2=has_v2))
     print()
     print(layouts_table(a.results))
     print(json.dumps(summary, indent=1))

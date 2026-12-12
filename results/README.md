@@ -4,7 +4,7 @@ Every number and figure in the README comes from the files here (`python tools/m
 
 ```
 results/<method>/<run>/eval.jsonl        one record per checkpoint (xsoma/evaluate.py)
-results/xsoma*/<run>/log.jsonl           XSoma's training log (every 50 iterations)
+results/xsoma*/<run>/log.jsonl           XSoma's training log
 results/xsoma*/<run>/config.json         the run's full configuration
 results/<fast_sac|ppo>*/<run>/train_log.csv  the training time Holosoma logs ("Total time") per logged iteration
 ```
@@ -14,19 +14,26 @@ starts, and `log.jsonl` records both its clocks. Holosoma compiles inside its tr
 logged training time at its iteration, minus the extra time of the first logged interval, in which the compilation happens
 (about 12 s for FastSAC, 0.3 s for PPO). `tools/make_figures.py` does both (`training_seconds`).
 
-Methods, each trained for at least 15 minutes with a checkpoint about every 15 s, so that every learning curve covers the
-15 minutes shown: `xsoma` (this repository's defaults on one GPU), `xsoma_2gpu`, `xsoma_3gpu` and `xsoma_4gpu` (`python
-train.py --layout AL` on two to four GPUs), `fast_sac` and `ppo` (Holosoma `79ba714`, presets `g1_29dof_fast_sac` and
-`g1_29dof` on its MJWarp backend at terrain scale 0.5, 4096 envs, unmodified, run as `tools/run_holosoma.sh` does, with a
-checkpoint every 250 and every 15 iterations; their checkpoints converted with `tools/holosoma_ckpt.py`). Two sets of longer
-runs answer what lies beyond 15 minutes: `fast_sac_full` (FastSAC's whole 50,000-iteration schedule, a checkpoint every 1000
-iterations: its tracking at the end) and `ppo_full` (PPO's first hour, a checkpoint every 100 iterations: it does not reach
-the target within it). Runs are named by seed. All runs: NVIDIA H100s (95 GB) on the same cluster; the 1-GPU runs four per
-node, the 2-GPU runs two per node, the 3- and 4-GPU runs one per node (a 3-GPU run next to an evaluation on the fourth GPU).
-The multi-GPU and Holosoma runs were evaluated after training, in a separate step with the evaluator's defaults.
-FastSAC has eight runs (seeds 42 and 1 to 7), as its time to the target varies from run to run even with the same seed
-(8.77 to 10.82 minutes here); an earlier set of four 14-minute runs with the same settings, not published as it ends
-before the figures do, took 8.64 minutes (8.21 to 8.92).
+### v2 and matched fine-grid v1 results (NVIDIA H100 80 GB SXM)
+
+- `xsoma_v2_1gpu` .. `xsoma_v2_4gpu` (4 seeds each): fine-grid time-to-target runs of `--form best1`..`best4` (default primed
+  clock with `--track_dense 0.3`), with 100% of saved checkpoints evaluated in the pinned MuJoCo Warp evaluator
+  (`xsoma/evaluate.py`) and zero post-hold dips over the following 15–30 s.
+- `xsoma_v2_1gpu_readme` .. `xsoma_v2_4gpu_readme` (4 seeds each): strict README-clock fine-grid runs (first runtime calls
+  inside the clock; `best1` with `--track_dense 0.3`, `best2`/`best3r`/`best4` with `--track_dense 0`).
+- `xsoma_v2_1gpu_15m` .. `xsoma_v2_4gpu_15m` (2 seeds each): full 15-minute runs of `--form best1`..`best4` on the 15-second
+  checkpoint grid (60 checkpoints evaluated per run; `log.jsonl` subsampled at stride 20 for repository size while preserving
+  exact startup offset).
+- `xsoma_v1_1gpu_fine`, `xsoma_v1_4gpu_fine` (2 seeds each): matched XSoma v1 controls (`1GPU` and `AL`) run on the exact
+  same fine checkpoint grid and H100 80 GB SXM hardware as v2.
+
+### Published v1 and Holosoma baselines (NVIDIA H100 95 GB)
+
+Each trained for at least 15 minutes with a checkpoint about every 15 s: `xsoma` (v1 defaults on one GPU), `xsoma_2gpu`,
+`xsoma_3gpu` and `xsoma_4gpu` (`python train.py --layout AL` on two to four GPUs), `fast_sac` and `ppo` (Holosoma `79ba714`,
+presets `g1_29dof_fast_sac` and `g1_29dof` on its MJWarp backend at terrain scale 0.5, 4096 envs, unmodified, run as
+`tools/run_holosoma.sh` does; checkpoints converted with `tools/holosoma_ckpt.py`). Longer runs: `fast_sac_full` (FastSAC's
+whole 50,000-iteration schedule) and `ppo_full` (PPO's first hour: does not reach the target within it).
 
 An evaluation record (`xsoma/evaluate.py`; 2048 robots, one 20-s episode each, the policy's mean action, training's
 randomization with the soles' friction at 0.8, terrain scale 0.5, penalties at full weight, the same seed for every checkpoint):

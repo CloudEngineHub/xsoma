@@ -11,53 +11,38 @@ Checkpoints, log.jsonl, config.json and eval.jsonl go to --log_dir.
 import os
 import sys
 
-# THE MEASURED BEST FORMS AS ONE WORD (TRACK INTEGRATE): python train.py --form best4 [more flags]. A form word sets the layout, the
-# flags and the switches (environment words) of one form. Every other flag of the command line wins (also one in front of the word). Environment words that are set
-# already stay. best1 = one card (recipe E1 on the lean rollout with layer kernels, bf16 fits, deferred fits, 16 warm-up steps, the
-# program prime before the clock, the policy mirror-tied below iteration 400: it learns both body sides from every rollout
-# early and is free later, the Muon momentum 0.9, and the two noise words of the recipe lo2: exploration noise 0.27 on the noisy
-# half of the worlds and 40 percent of the imagined rollouts with a fresh command). best3 = three cards, the fastest multi-card form (layout AWL with ONE
-# learner: actor | world model | learner, the learner round as one CUDA graph, the mirror-tied policy, recipe lo2 of the sweep
-# engine, the fits in bf16 with deferred gradients, and the model rate falling to 0.2 of its start by iteration 340: the fast
-# fits need this low late rate, with the ending 0.5 of the recipe they leave gradient spikes late in a 15 minute run). best4 = four cards
-# (best3 with TWO learner cards that average their gradients into one update per round: actor | world model | learner | learner.
-# The round is bound by its kernel count, not by the card, so the second learner halves the gradient noise at the same round
-# time. It reaches the target at the time of best3, the fourth card buys a few percent at most). All carry the falling policy rate
-# and the staggered time-outs: without them the level does not stay over the full 15 minutes. All need the Python 3.12
-# environment with NablaEngine.
+# Named v2 presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
+# Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
+# best1 = 1 GPU (NablaEngine, fused imagined-step/layer FFI kernels, bf16 deferred WM fits, RMSNorm + Muon policy,
+# mirror-tied below iteration 400). best2 = 2 GPUs (AL layout). best3 = 3 GPUs (AWL layout: actor | world model |
+# persistent CUDA-graph learner). best4 = 4 GPUs (AWL with 2 gradient-averaging learners). best3r = best3 on the strict
+# README clock (no pre-clock library warmup or priming). All v2 forms include decaying LR schedules and staggered episode
+# timeouts for 15-minute stability, and require the Python 3.12 NablaEngine environment (tools/fast_env.sh).
 _E1 = "--pi_lr 5.2e-3 --wm_lr 4.7e-3 --wm_only_iters 18 --pi_ema 0.9 --wm_lr_end 0.25"
-_NET = "--pi_batch 512 --pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms --wm_hidden 512,512 --buffer_steps 50 --physics nabla"
-# --lib_start 1 (TRACK XSLAYOUT): one small matrix product per card at the process start, so the first program inside the clock
-# does not pay the library start-up (about 1.4 s per card before the build, the compilation and the clock).
+_NET = "--pi_batch 512 --pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms --wm_hidden 512,512 --buffer_steps 50 --physics nabla --track_dense 0.3"
+# --lib_start 1 warms cuBLAS once per GPU before compilation/clock so the first in-clock matmul does not pay library init.
 _LONG = "--pi_lr_end 0.3 --pi_decay_at 300 --pi_decay_len 300 --stagger 1 --lib_start 1"
-# _LO2: the recipe of the multi-card forms (lo2 of the sweep engine with the late model rate of the fast fits).
+# Multi-GPU hyperparameter recipe with low final world-model LR (--wm_lr_end 0.2) to prevent late gradient spikes over 15 min.
 _LO2 = ("--log_every 25 --pi_lr 0.009203 --pi_mom 0.7 --pi_ema 0.9 --pi_clip 1.698 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
         "--wm_b2 0.99 --wm_gate 4.0 --wm_lr 0.005677 --wm_lr_end 0.2 --wm_decay_at 100 --wm_decay_len 240 --wm_only_iters 7 "
         "--action_noise 0.2702 --det_share 0.5 --cmd_fresh 0.4011 --warmup_steps 32 --wm_eval 0")
-_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET + " " + _LO2  # three and four cards
+_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET + " " + _LO2  # 3 and 4 GPUs
           + " --pi_lr_warm 4 --awl_persist 1 --flat 1 --imag_unroll 48 --awl_pipe 1 --pi_sym 1 --prime 20 --mm_bf16 all --wm_defer 1 " + _LONG)
-# best2 = two cards (layout AL: the first card collects and fits the model, the second card updates the policy once per iteration
-# and hands it back. The recipe of best3 with a longer ramp and a later fall of the policy rate, the mirror-tied policy, the fits
-# in bf16 with deferred gradients).
+# 2 GPUs (layout AL: GPU 0 collects and fits the world model, GPU 1 updates the policy once per iteration).
 _TWO = ("--layout AL --pi_updates 1 --fast 1 --ring 1 --kin 5 --lnk 1 --warm_learn 1 " + _NET + " " + _LO2
         + " --pi_lr_warm 7 --pi_sym 1 --mm_bf16 all --wm_defer 1 --pi_lr_end 0.3 --pi_decay_at 600 --pi_decay_len 600 --stagger 1")
-# AN OPTION, NOT IN ANY FORM WORD (the form words keep the published reward mix): --track_dense 0.3 on top of a word adds the dense
-# tracking term of TRACK NN, a pseudo-Huber penalty on the velocity error in the IMAGINED reward that pulls a policy that does not walk
-# yet towards the command. Its weight fades to zero with the penalty curriculum, so the long run is trained on the published reward.
+# Faded dense velocity-tracking penalty in imagination (--track_dense 0.3, enabled in _NET; pass --track_dense 0 to disable):
+# pseudo-Huber shaping term whose weight fades to zero with the penalty curriculum so long runs optimize the exact published reward.
 FORMS = {
     "best1": ("XS_LNK_RB=1", "--layout 1GPU --fast 1 --ring 1 --flat 1 --kin 5 --lnk 1 --imag_unroll 48 " + _NET + " " + _E1
               + " --wm_decay_at 100 --wm_decay_len 50 --mm_bf16 all --prime 20 --wm_defer 1 --warmup_steps 16 " + _LONG
               + " --pi_sym 1 --pi_sym_until 400 --pi_mom 0.9 --action_noise 0.2702 --cmd_fresh 0.4011"),
     "best2": ("", _TWO),
-    # best3 starts with 8 warm-up collections in place of the 32 of the recipe (TRACK XSLAYOUT): a model fit needs wm_window + 1 = 9 steps
-    # in the buffer, so 8 are the shortest start whose first fit is real. The 24 more cost 0.065 s and fill the 50-step buffer with the
-    # untrained policy. best4 and best3r keep 32: the short start buys nothing there (measured).
+    # best3 uses 8 warm-up steps (minimum for a full wm_window + 1 = 9 buffer fill). best4 and best3r keep 32.
     "best3": ("", "--layout AWL --learners 1 " + _MULTI + " --warmup_steps 8"),
     "best4": ("", "--layout AWL --learners 2 --pi_mean 1 " + _MULTI),
 }
-# best3r = best3 on the README clock (only the compilation runs before the clock, as in the published code): no library start-up
-# and no program priming before the clock, and the learner card and the world-model card make the first calls of their programs
-# beside the actor's warm-up collection (--first_calls parc, TRACK XSLAYOUT).
+# best3r = best3 on the strict README clock (compilation excluded, first runtime calls inside the clock, overlapped via --first_calls parc).
 FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
 
 

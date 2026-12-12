@@ -145,6 +145,6 @@ SOFTWARE.
 
 ## Dependencies
 
-JAX, MuJoCo, MJX, MuJoCo Warp and NVIDIA Warp (Apache-2.0), NumPy, Matplotlib and Pillow are installed from their own
-distributions under their own licenses and are not redistributed here. Holosoma itself (for the baselines and
+JAX, MuJoCo, MJX, MuJoCo Warp, NVIDIA Warp and NablaEngine (Apache-2.0), NumPy, Matplotlib and Pillow are installed from
+their own distributions under their own licenses and are not redistributed here. Holosoma itself (for the baselines and
 `tools/holosoma_dump.py`) is installed from its own repository.
