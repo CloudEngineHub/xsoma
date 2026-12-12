@@ -15,8 +15,8 @@ release, see tag `v1` or run `python train.py` without `--form`.
   <img alt="Training time to Holosoma's FastSAC tracking bar on H100s: XSoma v2, XSoma v1, Holosoma FastSAC, and Holosoma PPO" src="figures/time_to_target.png">
 </picture>
 
-<p align="center"><img src="figures/xsoma.gif" width="720" alt="The G1 walking over rough ground and pits under an XSoma policy, following a sequence of velocity commands"></p>
-<p align="center"><sub>The G1 driven by an XSoma policy over Holosoma's rough ground and pits, replayed in MuJoCo.</sub></p>
+<p align="center"><img src="figures/xsoma.gif" width="720" alt="XSoma v2: 457x faster rough-terrain locomotion on the Unitree G1"></p>
+<p align="center"><sub>The G1 driven by an XSoma v2 policy after 1.6 s of training (4 H100s) over Holosoma's rough ground and pits, replayed in MuJoCo.</sub></p>
 
 ## Results
 

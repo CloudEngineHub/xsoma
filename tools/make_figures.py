@@ -231,44 +231,55 @@ def rounded_bar(ax, y, value, height, color, radius_px=4.0):
 
 def learning_curves(results, theme, out, has_v2=False):
     t = setup(theme)
-    fig, axes = plt.subplots(1, 3, figsize=(12.0, 4.0), facecolor=t["surface"])
-    # Extra density in first 0.5 min so sub-5s v2 climbs from 0 cleanly
-    grid = np.unique(np.concatenate([np.linspace(0, 0.4, 81), np.linspace(0.4, BUDGET, 441)]))
+    fig, axes = plt.subplots(1, 3, figsize=(12.2, 4.1), facecolor=t["surface"])
+    grid_15m = np.unique(np.concatenate([np.linspace(0, 0.4, 81), np.linspace(0.4, BUDGET, 441)]))
+    grid_60s = np.linspace(0, 1.0, 241)  # in minutes (0..1.0 min = 0..60 s)
     order = CURVE_ORDER_V2 if has_v2 else CURVE_ORDER_V1
     fast_of = {v: k for k, v in V2_LONG.items()}
-    for ax, (key, title, sub, line) in zip(axes, METRICS):
+    v1_fine = {"xsoma": "xsoma_v1_1gpu_fine", "xsoma_4gpu": "xsoma_v1_4gpu_fine"}
+    for idx_ax, (ax, (key, title, sub, line)) in enumerate(zip(axes, METRICS)):
         style_axes(ax, t)
+        is_60s = has_v2 and idx_ax == 0
+        grid = grid_60s if is_60s else grid_15m
         for m in order:  # baselines first, v1 next, v2 on top
             if m not in results:
                 continue
             runs = results[m]
-            # For 15-min v2 runs (first ckpt at 0.25 min), prepend real fine-grid early checkpoints (t < 0.24 min)
-            # so the 0..15s rise starts cleanly at t=0 rather than floating at 0.25 min.
-            if m in fast_of and fast_of[m] in results:
-                f_runs = results[fast_of[m]]
+            # Prepend real fine-grid early checkpoints so 0..60 s curves show true sub-second resolution
+            f_key = fast_of.get(m) or (v1_fine.get(m) if is_60s else None)
+            if f_key and f_key in results:
+                f_runs = results[f_key]
                 stitched = []
                 for idx, long_rows in enumerate(runs):
                     f_rows = f_runs[idx % len(f_runs)]
-                    t_cut = long_rows[0]["min"] - 1e-4
-                    early = [r for r in f_rows if r["min"] < t_cut]
-                    stitched.append(early + long_rows)
+                    t_cut = f_rows[-1]["min"]
+                    tail = [r for r in long_rows if r["min"] > t_cut + 1e-4]
+                    stitched.append(f_rows + tail)
                 runs = stitched
             v = curve(runs, key, grid)
             with np.errstate(all="ignore"), warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)  # grid points no run covers
+                warnings.simplefilter("ignore", RuntimeWarning)
                 mean, lo, hi = np.nanmean(v, 0), np.nanmin(v, 0), np.nanmax(v, 0)
-            live = ~np.isnan(v).any(0)  # where every run has data, so the mean never mixes different sets of runs
+            live = ~np.isnan(v).any(0)
             col = color_of(m, t, has_v2=has_v2)
-            ax.fill_between(grid[live], lo[live], hi[live], color=col, alpha=0.12, lw=0, zorder=2)
-            ax.plot(grid[live], mean[live], color=col, lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=3,
+            xg = grid[live] * 60.0 if is_60s else grid[live]
+            ax.fill_between(xg, lo[live], hi[live], color=col, alpha=0.12, lw=0, zorder=2)
+            ax.plot(xg, mean[live], color=col, lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=3,
                     label=name(m, results, has_v2=has_v2))
         if line is not None:
             ax.axhline(line, color=t["muted"], lw=1.0, ls=(0, (4, 3)), zorder=1)
-        ax.set_xlim(0, BUDGET)
-        ax.set_xticks(np.arange(0, BUDGET + 1, 5))
-        ax.set_title(title, loc="left", color=t["ink"], fontsize=11.5, pad=18)
+        if is_60s:
+            ax.set_xlim(0, 60)
+            ax.set_xticks([0, 15, 30, 45, 60])
+            ax.set_ylim(0, 1.75)
+            ax.set_title("Velocity tracking (first 60 s)", loc="left", color=t["ink"], fontsize=11.5, pad=18)
+            ax.set_xlabel("seconds of training", color=t["ink2"], fontsize=10)
+        else:
+            ax.set_xlim(0, BUDGET)
+            ax.set_xticks(np.arange(0, BUDGET + 1, 5))
+            ax.set_title(title + (" (15 min)" if has_v2 else ""), loc="left", color=t["ink"], fontsize=11.5, pad=18)
+            ax.set_xlabel("minutes of training", color=t["ink2"], fontsize=10)
         ax.text(0, 1.03, sub, transform=ax.transAxes, color=t["muted"], fontsize=9, va="bottom")
-        ax.set_xlabel("minutes of training", color=t["ink2"], fontsize=10)
         if key == "success":
             ax.set_ylim(0, 1.0)
             ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0, decimals=0))
