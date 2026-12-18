@@ -106,6 +106,24 @@ def text_panel(summ):
     d = ImageDraw.Draw(img)
     x = 40
     t_f = float(np.mean(summ["fast_sac"]["held"]))
+    if "xsoma_v3_4gpu" in summ:
+        t_4 = float(np.mean(summ["xsoma_v3_4gpu"]["held"]))
+        t_1 = float(np.mean(summ["xsoma_v3_1gpu"]["held"]))
+        d.text((x, 40), "XSoma v3", font=font(48, bold=True), fill=INK)
+        d.text((x - 6, 96), f"{t_f / t_4:.0f}×", font=font(148, bold=True), fill=TEAL)
+        d.text((x, 266), "faster than FastSAC to", font=font(32), fill=INK)
+        d.text((x, 305), "Holosoma's tracking bar", font=font(32), fill=INK)
+        rows = [
+            (f"{t_4 * 60:.2f} s", TEAL, "XSoma v3, 4 H100s"),
+            (f"{t_1 * 60:.2f} s", TEAL, "XSoma v3, 1 H100"),
+            (f"{t_f:.2f} min", GRAY, "FastSAC, 1 H100"),
+        ]
+        num, small = font(38, bold=True), font(24)
+        off = int(max(d.textlength(r[0], font=num) for r in rows)) + 16
+        for j, (value, color, label) in enumerate(rows):
+            d.text((x, 372 + 50 * j), value, font=num, fill=color)
+            d.text((x + off, 372 + 50 * j + 10), label, font=small, fill=INK2)
+        return img
     if "xsoma_v2_4gpu" in summ:
         t_4 = float(np.mean(summ["xsoma_v2_4gpu"]["held"]))
         t_1 = float(np.mean(summ["xsoma_v2_1gpu"]["held"]))

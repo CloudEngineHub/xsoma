@@ -375,32 +375,6 @@ def time_to_target_figure(summary, theme, out, has_v2=False, has_v3=False):
     if has_v2:
         ax.text(x_mean, -0.82, "mean", transform=col_tr, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
         ax.text(x_speed, -0.82, "speedup", transform=col_tr, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
-        # Zoom inset for sub-minute v3 & v2 rows in the open upper-right quadrant
-        zoom_keys = [m for m in keys if (m.startswith("xsoma_v3_") or m.startswith("xsoma_v2_")) and summary[m]["held"]]
-        if len(zoom_keys) >= 2 and max(max(summary[m]["held"]) for m in zoom_keys) * 60.0 < 30.0:
-            inset = ax.inset_axes([0.36, 0.49, 0.61, 0.48])
-            inset.set_facecolor(t["surface"])
-            for spn in inset.spines.values():
-                spn.set_color(t["grid"])
-                spn.set_linewidth(1.0)
-            inset.spines["top"].set_visible(False)
-            inset.spines["right"].set_visible(False)
-            z_max_s = max(max(summary[m]["held"]) for m in zoom_keys) * 60.0
-            inset_top = float(np.ceil((z_max_s + 0.5) / 1.0) * 1.0)
-            inset.set_xlim(0, inset_top)
-            inset.set_ylim(len(zoom_keys) - 0.55, -0.55)
-            inset.grid(axis="x", color=t["grid"], lw=0.8)
-            inset.set_axisbelow(True)
-            fig.canvas.draw()
-            for j, m in enumerate(zoom_keys):
-                secs = [x * 60.0 for x in summary[m]["held"]]
-                mean_s = float(np.mean(secs))
-                rounded_bar(inset, j, mean_s, 0.54, color_of(m, t, has_v2=True, has_v3=has_v3), radius_px=3.0)
-                inset.scatter(secs, [j] * len(secs), s=22, facecolor=t["surface"], edgecolors=t["ink"], linewidths=1.0, zorder=3)
-            z_lbls = [(("v3 " if m.startswith("xsoma_v3_") else "v2 ") if has_v3 else "") + f"{GPUS[m]} GPU" + ("s" if GPUS[m] > 1 else "") for m in zoom_keys]
-            inset.set_yticks(range(len(zoom_keys)), z_lbls, color=t["ink2"], fontsize=8.6)
-            inset.tick_params(axis="both", length=0, colors=t["ink2"], labelsize=8.6)
-            inset.set_xlabel("zoom: XSoma v3 & v2 (seconds)" if has_v3 else "zoom: XSoma v2 (seconds)", color=t["muted"], fontsize=8.8, labelpad=2)
     ax.set_yticks(range(n), [name(m, keys, has_v2=has_v2) for m in keys], color=t["ink"], fontsize=11)
     ax.tick_params(axis="y", pad=8)
     ax.set_xticks(np.arange(0, top + 0.1, 2 if has_v2 else 5))
