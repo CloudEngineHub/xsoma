@@ -99,7 +99,9 @@ def quat_to_rotvec(q):
     """Rotation vector (axis times angle) of quaternions, for the shorter of the two equivalent rotations (w >= 0)."""
     q = q * jnp.where(q[..., :1] < 0, -1.0, 1.0)
     v = q[..., 1:]
-    sin_half = jnp.linalg.norm(v, axis=-1, keepdims=True)
+    # Keep sqrt's VJP finite at the identity, even in the inactive branch.
+    # This floor is below the existing small-angle threshold of 1e-6.
+    sin_half = jnp.sqrt(jnp.maximum(jnp.sum(v * v, axis=-1, keepdims=True), 1e-14))
     half = jnp.arctan2(sin_half, q[..., :1])
     scale = jnp.where(sin_half < 1e-6, 2.0 / jnp.maximum(q[..., :1], 1e-6), 2 * half / (sin_half + 1e-12))
     return v * scale

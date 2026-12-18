@@ -201,14 +201,35 @@ class Consts:
         by_lane = defaultdict(list)
         for i, f in enumerate(self.sole_frame):
             by_lane[fl[f]].append(i)
-        for ln, idx in sorted(by_lane.items()):  # solesplit > 1: a branch's sole points are spread over that many lanes
-            per = -(-len(idx) // max(1, getattr(self, "solesplit", 1)))
-            for c in range(0, len(idx), per):
-                if c:
-                    ln, self.L = self.L, self.L + 1
-                self.lane_out.update({("FE", 13 + i): ln for i in idx[c : c + per]})
+        ss = max(1, getattr(self, "solesplit", 1))
+        sb = max(0, getattr(self, "sole_bias", 0))
+        for ln, idx in sorted(by_lane.items()):  # solesplit > 1: spread a branch's sole points; sole_bias shifts points off the collider-bearing leg lane
+            n_idx = len(idx)
+            if ss <= 1 or n_idx <= 1:
+                self.lane_out.update({("FE", 13 + i): ln for i in idx})
+                continue
+            first_n = max(0, -(-n_idx // ss) - sb)
+            rem = idx[first_n:]
+            self.lane_out.update({("FE", 13 + i): ln for i in idx[:first_n]})
+            if rem:
+                n_extra = ss - 1 if first_n > 0 else ss
+                per = -(-len(rem) // max(1, n_extra))
+                for c in range(0, len(rem), per):
+                    new_ln, self.L = self.L, self.L + 1
+                    self.lane_out.update({("FE", 13 + i): new_ln for i in rem[c : c + per]})
         ex = [0, 1, 0, 0, fl[0], fl[1], fl[2], fl[2], fl[3], fl[3], fl[2], fl[3]] + self.cm_lanes
         self.lane_out.update({("EX", e): ln for e, ln in enumerate(ex)})
+        # Compact lane map for world-model fit (S1 + FE only: zero colliders, zero arms, zero reward/termination)
+        self.wm_lane_out = {("S1", k): (0 if k < 18 else 1) for k in range(self.NS)}
+        self.wm_lane_out.update({("FE", k): 0 for k in list(range(13)) + [13 + self.ns + i for i in range(3)]})
+        wm_L = 2
+        wm_ss = max(2, ss)
+        for _, idx in sorted(by_lane.items()):
+            per = -(-len(idx) // wm_ss)
+            for c in range(0, len(idx), per):
+                self.wm_lane_out.update({("FE", 13 + i): wm_L for i in idx[c : c + per]})
+                wm_L += 1
+        self.L_wm = wm_L
 
 
 def integrate(o, K, S, Y, C):
@@ -284,16 +305,28 @@ def stage2(o, K, S1, A, AL, CX, C):
     soles = [over(f, K.sole_local[k], K.sole_radius[k]) for k, f in enumerate(K.sole_frame)]
     FE = [height] + tilt + vb + wb + soles + [-R[2][0], -R[2][1], -R[2][2]]
     cmd, DT, wt = CX[0:3], K.DT, K.rcfg
-    lin = o.exp(-(sq(cmd[0] - vb[0]) + sq(cmd[1] - vb[1])) / 0.25)
-    ang = o.exp(-sq(cmd[2] - wb[2]) / 0.25)
+    e_lin = sq(cmd[0] - vb[0]) + sq(cmd[1] - vb[1])
+    e_ang = sq(cmd[2] - wb[2])
+    lin = o.exp(-e_lin / 0.25)
+    ang = o.exp(-e_ang / 0.25)
     r_root = (((DT * wt["tracking_lin_vel"]) * lin + (DT * wt["tracking_ang_vel"]) * ang) + (DT * wt["ang_vel_xy"]) * scale * (sq(wb[0]) + sq(wb[1]))
               + (DT * wt["orientation"]) * scale * (sq(R[2][0]) + sq(R[2][1]))) + DT * wt["alive"]  # fmt: skip
+    td_gain = float(getattr(K, "track_dense", 0.0))
+    if td_gain != 0.0:
+        cur_init = float(getattr(K, "cur_init", 0.5))
+        cur_max = float(getattr(K, "cur_max", 1.0))
+        g_td = td_gain * (cur_max - scale) / (cur_max - cur_init)
+        r_root = r_root - (g_td * DT) * (wt["tracking_lin_vel"] * (o.sqrt(1.0 + e_lin / 0.25) - 1.0) + wt["tracking_ang_vel"] * (o.sqrt(1.0 + e_ang / 0.25) - 1.0))
     acc = 0.0
     for j in range(J):
         acc = acc + ((DT * wt["action_rate"]) * sq(AL[j] - A[j]) + (DT * wt["pose"] * K.pose_w[j]) * sq(q[j] - K.default_q[j]))
     yaw = o.atan2(R[1][0], R[0][0])
     fo = [o.sqrt(sq(Rs[out[f]][2][0]) + sq(Rs[out[f]][2][1])) for f in (2, 3)]
-    EX = [r_root, acc * scale, o.cos(yaw), o.sin(yaw), foot_h[0], foot_h[1], P[out[2]][0], P[out[2]][1], P[out[3]][0], P[out[3]][1], fo[0], fo[1]]
+    hc, hs = o.cos(yaw), o.sin(yaw)
+    if getattr(K, "close_feet_st", 0.0):
+        hc = hc + o.sel(o.lt(n, 0.1), 0.0, c - o.sg(c))
+        hs = hs + o.sel(o.lt(n, 0.1), 0.0, s - o.sg(s))
+    EX = [r_root, acc * scale, hc, hs, foot_h[0], foot_h[1], P[out[2]][0], P[out[2]][1], P[out[3]][0], P[out[3]][1], fo[0], fo[1]]
     for ln in K.cm_lanes:
         cm = None
         for k, f in enumerate(K.coll_frame):
@@ -309,6 +342,10 @@ def combine(o, K, EX, CX, C):
     phase = o.exp(-(sq(EX[4] - sw[0]) + sq(EX[5] - sw[1])) / 0.008)
     lat = EX[2] * (EX[7] - EX[9]) - EX[3] * (EX[6] - EX[8])
     close = o.sel(o.lt(o.sel(o.lt(lat, 0.0), -lat, lat), 0.15), 1.0, 0.0)
+    st_w = float(getattr(K, "close_feet_st", 0.0))
+    if st_w != 0.0:
+        soft_c = o.sigm((0.15 - lat) / 0.02)
+        close = close + st_w * (soft_c - o.sg(soft_c))
     r = (((EX[0] + EX[1]) + (DT * wt["feet_phase"]) * phase) + (DT * wt["close_feet_xy"]) * scale * close) + (DT * wt["feet_ori"]) * scale * (EX[10] + EX[11])
     cmin = EX[12]
     for e in EX[13:]:
@@ -548,25 +585,75 @@ def programs(K, lang):
     return dict(fwd=fwd, comb=comb, bwd_a=bwd_a, bwd_b=bwd_b, nslot=len(slots))
 
 
+def programs_wm(K, lang):
+    """Lightweight tail programs for world-model fit (S1 + FE only: zero colliders, zero arms, zero reward/termination)."""
+    py = lang == "py"
+    load = (lambda a, k: f"{a}[{k}]") if py else (lambda a, k: f"p{a}[{k}]")
+    store = (lambda a, k, v: f"o_{a}[{k}] = {v}") if py else (lambda a, k, v: f"q{a}[{k}] = {v};")
+    shr = (lambda i: f"sh[{i}]") if py else (lambda i: f"sh[{i} * 32 + slot]")
+    shw = (lambda i, v: f"sh[{i}] = {v}") if py else (lambda i, v: f"sh[{i} * 32 + slot] = {v};")
+    zero = "0.0" if py else "0.0f"
+    J, NS, NY, L = K.J, K.NS, K.NY, K.L_wm
+    tf = Tape(())
+    S1n = integrate(TapeOps(tf), K, tf.arr("S", NS), tf.arr("Y", NY), tf.arr("C", K.NC))
+    FEn, _ = stage2(TapeOps(tf), K, S1n, [0.0] * J, [0.0] * J, [0.0] * K.NCX, tf.arr("C", K.NC))
+    outs = {"S1": S1n, "FE": FEn}
+    fwd = []
+    for ln in range(L):
+        mine = sorted(key for key, lane in K.wm_lane_out.items() if lane == ln)
+        e = Emit(tf, lang, "", load)
+        st = e.forward({outs[a][k].i for a, k in mine})
+        for a, k in mine:
+            st.append(store(a, k, e.n(outs[a][k].i)))
+        fwd.append(st)
+    t2 = Tape(("S1",))
+    FE2, _ = stage2(TapeOps(t2), K, t2.arr("S1", NS), [0.0] * J, [0.0] * J, [0.0] * K.NCX, t2.arr("C", K.NC))
+    slots, bwd_a = {}, []
+    for ln in range(L):
+        e2 = Emit(t2, lang, "", load)
+        seeded = [(FE2[k].i, load("GFE", k)) for (a, k), lane in sorted(K.wm_lane_out.items()) if lane == ln and a == "FE"]
+        rev2, g2 = e2.reverse(seeded)
+        st = e2.forward(e2.used) + rev2
+        for (a, k), b in sorted(g2.items()):
+            assert a == "S1"
+            slots[(ln, k)] = len(slots)
+            st.append(shw(slots[(ln, k)], b))
+        bwd_a.append(st)
+    t1 = Tape(("S", "Y"))
+    S1b = integrate(TapeOps(t1), K, t1.arr("S", NS), t1.arr("Y", NY), t1.arr("C", K.NC))
+    bwd_b, done = [], set()
+    for ks in (range(18), range(18, NS)):
+        e1 = Emit(t1, lang, "", load)
+        rev, g = e1.reverse([(S1b[k].i, "(" + " + ".join([load("GS1", k)] + [shr(slots[(ln, k)]) for ln in range(L) if (ln, k) in slots]) + ")") for k in ks])
+        assert not (set(g) & done), "an input gradient from two lanes"
+        done |= set(g)
+        bwd_b.append(e1.forward(e1.used) + rev + [store("G" + a, k, b) for (a, k), b in sorted(g.items())])
+    bwd_b[1] += [store("G" + a, k, zero) for a, n in (("S", NS), ("Y", NY)) for k in range(n) if (a, k) not in done]
+    return dict(fwd=fwd, bwd_a=bwd_a, bwd_b=bwd_b, nslot=len(slots))
+
+
 FWD_IN, FWD_OUT = ("S", "Y", "A", "AL", "CX", "TAB", "C"), ("S1", "FE", "R", "DN", "EX")
 BWD_IN, BWD_OUT = ("S", "Y", "S1", "EX", "A", "AL", "CX", "TAB", "C", "GS1", "GFE", "GR", "GDN"), ("GS", "GY", "GA", "GAL")
+WM_FWD_IN, WM_FWD_OUT = ("S", "Y", "TAB", "C"), ("S1", "FE")
+WM_BWD_IN, WM_BWD_OUT = ("S", "Y", "S1", "TAB", "C", "GS1", "GFE"), ("GS", "GY")
 
 
 def c_text(K):
-    """(CUDA C text of xs_tail_fwd and xs_tail_bwd, facts for the caller)."""
+    """(CUDA C text of xs_tail_fwd, xs_tail_bwd, xs_tail_wm_fwd, xs_tail_wm_bwd, facts for the caller)."""
     OPT["rcp"], OPT["sc"] = os.environ.get("XS_TAIL_RCP", "1") == "1", int(os.environ.get("XS_TAIL_SC", "2") or 2)  # generation 9: both on (XS_TAIL_RCP=0 XS_TAIL_SC=0 give the old text)
     P = programs(K, "c")
+    PW = programs_wm(K, "c")
     width = dict(S=K.NS, Y=K.NY, A=K.J, AL=K.J, CX=K.NCX, S1=K.NS, FE=K.nF, R=1, DN=1, EX=K.nE, GS1=K.NS, GFE=K.nF, GR=1, GDN=1, GS=K.NS, GY=K.NY, GA=K.J, GAL=K.J)
-    assert max(P["nslot"], K.nE) * 128 <= 46000, "the shared memory of a thread block"
+    assert max(P["nslot"], PW["nslot"], K.nE) * 128 <= 46000, "the shared memory of a thread block"
 
-    def head(name, ins, outs, nsh):
+    def head(name, ins, outs, nsh, nlanes=K.L):
         sig = ", ".join([f"const float* __restrict__ {a}" for a in ins] + [f"float* __restrict__ {a}" for a in outs] + ["int B"])
-        L = [f'extern "C" __global__ void {name}({sig}) {{', f"  __shared__ float sh[{nsh} * 32];",
-             "  const int lane = threadIdx.x >> 5, slot = threadIdx.x & 31;", "  const int row = blockIdx.x * 32 + slot;", "  const bool ok = row < B;"]  # fmt: skip
-        if os.environ.get("XS_TAIL_ONE", "0") == "1":  # TIMING EXPERIMENT ONLY (with XTK_ONE=1 in the handler): one lane per thread
-            #                                           block, so every warp has a multiprocessor of its own. The lanes' shared
-            #                                           memory hand-over is broken: r, dn and the phase B outputs are wrong.
-            L[2:4] = [f"  const int lane = blockIdx.x % {K.L}, slot = threadIdx.x & 31;", f"  const int row = (blockIdx.x / {K.L}) * 32 + slot;"]
+        L = [f'extern "C" __global__ void {name}({sig}) {{']
+        if nsh > 0:
+            L.append(f"  __shared__ float sh[{nsh} * 32];")
+        L += ["  const int lane = threadIdx.x >> 5, slot = threadIdx.x & 31;", "  const int row = blockIdx.x * 32 + slot;", "  const bool ok = row < B;"]
+        if os.environ.get("XS_TAIL_ONE", "0") == "1" and name in ("xs_tail_fwd", "xs_tail_bwd"):
+            L[2:4] = [f"  const int lane = blockIdx.x % {nlanes}, slot = threadIdx.x & 31;", f"  const int row = (blockIdx.x / {nlanes}) * 32 + slot;"]
         L += [f"  const float* p{a} = {a};" if a in ("TAB", "C") else f"  const float* p{a} = {a} + (size_t)row * {width[a]};" for a in ins]
         return L + [f"  float* q{a} = {a} + (size_t)row * {width[a]};" for a in outs]
 
@@ -576,11 +663,14 @@ def c_text(K):
             L += [f"  case {i}: {{"] + ["    " + s for s in st] + ["  } break;"]
         return L + ["  }"]
 
-    T = [f"// GENERATED by xsoma/tailgen.py (do not edit): the tail of the lean imagined step, {K.L} lanes, J = {K.J}."]
+    T = [f"// GENERATED by xsoma/tailgen.py (do not edit): the tail of the lean imagined step, {K.L} lanes (wm: {K.L_wm} lanes), J = {K.J}."]
     T += head("xs_tail_fwd", FWD_IN, FWD_OUT, K.nE) + lanes(P["fwd"]) + ["  __syncthreads();", "  if (ok && lane == 0) {"] + ["    " + s for s in P["comb"]] + ["  }", "}"]
     T += head("xs_tail_bwd", BWD_IN, BWD_OUT, P["nslot"]) + lanes(P["bwd_a"]) + ["  __syncthreads();"] + lanes(P["bwd_b"]) + ["}"]
+    T += head("xs_tail_wm_fwd", WM_FWD_IN, WM_FWD_OUT, 0, K.L_wm) + lanes(PW["fwd"]) + ["}"]
+    T += head("xs_tail_wm_bwd", WM_BWD_IN, WM_BWD_OUT, max(1, PW["nslot"]), K.L_wm) + lanes(PW["bwd_a"]) + ["  __syncthreads();"] + lanes(PW["bwd_b"]) + ["}"]
     facts = dict(lanes=K.L, nE=K.nE, nF=K.nF, NC=K.NC, nslot=P["nslot"], fwd=[len(s) for s in P["fwd"]], comb=len(P["comb"]),
-                 bwd_a=[len(s) for s in P["bwd_a"]], bwd_b=[len(s) for s in P["bwd_b"]])  # fmt: skip
+                 bwd_a=[len(s) for s in P["bwd_a"]], bwd_b=[len(s) for s in P["bwd_b"]],
+                 wm_lanes=K.L_wm, wm_fwd=[len(s) for s in PW["fwd"]], wm_bwd_a=[len(s) for s in PW["bwd_a"]], wm_bwd_b=[len(s) for s in PW["bwd_b"]])  # fmt: skip
     return "\n".join(T) + "\n", facts
 
 
@@ -686,6 +776,43 @@ def selftest():
                 worst_g = max(worst_g, abs(fd - grad[k]) / (1.0 + abs(fd)))
         print(f"case {case}: forward max abs diff {worst_f:.3e}, gradient max rel diff against finite differences {worst_g:.3e}")
     ok = worst_f < 1e-11 and worst_g < 2e-5
+    # Also test lightweight WM-only tail (S1 + FE, zero colliders/arms/reward)
+    PW = programs_wm(K, "py")
+    worst_wf = worst_wg = 0.0
+    for case in range(2):
+        R = [x for row in made_up(20 + case).rot[2] for x in row] if case else [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        S = g(2, 1.5) + [0.4] + R + g(3) + g(3, 2.0) + g(K.J, 0.5) + g(K.J, 3.0)
+        Y = g(K.NY, 1.0)
+        C = [abs(x) * 0.05 + 0.01 for x in g(K.NY)] + g(K.NY, 0.01) + [1.0, float(nx - 1), float(ny - 1)]
+        GS1, GFE = g(K.NS), g(K.nF)
+        ow = {a: [None] * n for a, n in (("S1", K.NS), ("FE", K.nF), ("GS", K.NS), ("GY", K.NY))}
+        nsw = {"math": math, "S": S, "Y": Y, "TAB": TAB, "C": C, "GS1": GS1, "GFE": GFE, **{"o_" + a: v for a, v in ow.items()}}
+        for st in PW["fwd"]:
+            exec("\n".join(st), nsw)
+        nsw["S1"] = ow["S1"]
+        shw = [None] * max(1, PW["nslot"])
+        for st in PW["bwd_a"]:
+            exec("\n".join(st), {**nsw, "sh": shw})
+        for st in PW["bwd_b"]:
+            exec("\n".join(st), {**nsw, "sh": shw})
+        S1, FE, _, _, _ = plain(K, S, Y, [0.0] * K.J, [0.0] * K.J, [0.0] * K.NCX, TAB, C)
+        worst_wf = max(worst_wf, max(abs(x - y) for x, y in zip(ow["S1"], S1)), max(abs(x - y) for x, y in zip(ow["FE"], FE)))
+
+        def wloss(S_, Y_):
+            s1, fe, _, _, _ = plain(K, S_, Y_, [0.0] * K.J, [0.0] * K.J, [0.0] * K.NCX, TAB, C)
+            return sum(c * v for c, v in zip(GS1, s1)) + sum(c * v for c, v in zip(GFE, fe))
+
+        for which, base, grad in ((0, S, ow["GS"]), (1, Y, ow["GY"])):
+            for k in range(len(base)):
+                h = 1e-6
+                args = [list(S), list(Y)]
+                args[which][k] += h
+                lp = wloss(*args)
+                args[which][k] -= 2 * h
+                fd = (lp - wloss(*args)) / (2 * h)
+                worst_wg = max(worst_wg, abs(fd - grad[k]) / (1.0 + abs(fd)))
+    print(f"wm_tail: forward max abs diff {worst_wf:.3e}, gradient max rel diff {worst_wg:.3e}")
+    ok = ok and worst_wf < 1e-11 and worst_wg < 2e-5
     print("TAILGEN_CHECK", "PASS" if ok else "FAIL")
     return ok
 

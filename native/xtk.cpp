@@ -20,7 +20,7 @@
 
 namespace ffi = xla::ffi;
 
-struct Mod { CUfunction fwd, bwd; };
+struct Mod { CUfunction fwd, bwd, wmfwd, wmbwd; };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
 static std::string SRC, PTX, ERR;
@@ -32,10 +32,16 @@ static bool compile_ptx(const std::string& src, std::string& ptx, int major, int
   char arch[64];
   snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", major, minor);
   const char* fm = getenv("XTK_FMAD");  // generation 9: fused multiply-add is ON by default (XTK_FMAD=0: off, the fp32 rounding of XLA's own kernels)
-  const char* opts[] = {arch, "--fmad=false"};
+  const char* fmath = getenv("XTK_FASTMATH");
+  const bool fastmath = (fmath != nullptr && fmath[0] == '1');
+  const char* opts[3];
+  int nopts = 0;
+  opts[nopts++] = arch;
+  if (fastmath) opts[nopts++] = "--use_fast_math";
+  else if (fm != nullptr && fm[0] == '0') opts[nopts++] = "--fmad=false";
   nvrtcProgram prog;
   if (nvrtcCreateProgram(&prog, src.c_str(), "xtk_kernels.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) { ERR = "nvrtcCreateProgram failed"; return false; }
-  if (nvrtcCompileProgram(prog, (fm != nullptr && fm[0] == '0') ? 2 : 1, opts) != NVRTC_SUCCESS) {
+  if (nvrtcCompileProgram(prog, nopts, opts) != NVRTC_SUCCESS) {
     size_t ls = 0; nvrtcGetProgramLogSize(prog, &ls); std::string lg(ls, 0); nvrtcGetProgramLog(prog, &lg[0]);
     ERR = "NVRTC compile failed: " + lg.substr(0, 4000); return false;
   }
@@ -56,11 +62,14 @@ static const Mod* get_mod() {
       cuDeviceGetAttribute(&ma, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
       cuDeviceGetAttribute(&mi, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
     }
-    if (!compile_ptx(SRC, PTX, ma, mi)) return nullptr;
+    if (!compile_ptx(SRC, PTX, ma, mi)) {
+      if (ma < 10 || !compile_ptx(SRC, PTX, 9, 0)) return nullptr;  // Blackwell forward-compat with CUDA 12.x NVRTC
+    }
   }
   CUmodule m; Mod md;
   if (cuModuleLoadData(&m, PTX.c_str()) != CUDA_SUCCESS) { ERR = "xtk: cuModuleLoadData failed"; return nullptr; }
-  if (cuModuleGetFunction(&md.fwd, m, "xs_tail_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.bwd, m, "xs_tail_bwd") != CUDA_SUCCESS) {
+  if (cuModuleGetFunction(&md.fwd, m, "xs_tail_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.bwd, m, "xs_tail_bwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.wmfwd, m, "xs_tail_wm_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.wmbwd, m, "xs_tail_wm_bwd") != CUDA_SUCCESS) {
     ERR = "xtk: cuModuleGetFunction failed"; return nullptr;
   }
   return &(MODS[ctx] = md);
@@ -127,6 +136,55 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XtkTailBwd, BwdImpl,
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
 
+static ffi::Error launch_wm(bool bwd, CUstream stream, int B, int lanes, std::vector<void*>& p) {
+  if (lanes < 1 || lanes > 32) return ffi::Error::InvalidArgument("xs_tail_wm: lanes must be 1 to 32");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  std::vector<void*> args;
+  for (auto& x : p) args.push_back(&x);
+  args.push_back(&B);
+  if (cuLaunchKernel(bwd ? m->wmbwd : m->wmfwd, (B + 31) / 32, 1, 1, 32 * lanes, 1, 1, 0, stream, args.data(), nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xs_tail_wm: launch failed");
+  return ffi::Error::Success();
+}
+
+static ffi::Error WmFwdImpl(CUstream stream, int32_t lanes, ffi::AnyBuffer S, ffi::AnyBuffer Y, ffi::AnyBuffer TAB, ffi::AnyBuffer C,
+                            ffi::Result<ffi::AnyBuffer> S1, ffi::Result<ffi::AnyBuffer> FE) {
+  if (S.dimensions().size() != 2) return ffi::Error::InvalidArgument("xs_tail_wm_fwd: S must be (B, n)");
+  int B = (int)S.dimensions()[0];
+  if (!rows(S, B) || !rows(Y, B) || !rows(*S1, B) || !rows(*FE, B) || TAB.element_type() != ffi::DataType::F32 || C.element_type() != ffi::DataType::F32)
+    return ffi::Error::InvalidArgument("xs_tail_wm_fwd: operands must be float32");
+  std::vector<void*> p = {S.untyped_data(), Y.untyped_data(), TAB.untyped_data(), C.untyped_data(), S1->untyped_data(), FE->untyped_data()};
+  return launch_wm(false, stream, B, lanes, p);
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XtkTailWmFwd, WmFwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Attr<int32_t>("lanes")
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error WmBwdImpl(CUstream stream, int32_t lanes, ffi::AnyBuffer S, ffi::AnyBuffer Y, ffi::AnyBuffer S1, ffi::AnyBuffer TAB, ffi::AnyBuffer C,
+                            ffi::AnyBuffer GS1, ffi::AnyBuffer GFE, ffi::Result<ffi::AnyBuffer> GS, ffi::Result<ffi::AnyBuffer> GY) {
+  if (S.dimensions().size() != 2) return ffi::Error::InvalidArgument("xs_tail_wm_bwd: S must be (B, n)");
+  int B = (int)S.dimensions()[0];
+  if (!rows(S, B) || !rows(Y, B) || !rows(S1, B) || !rows(GS1, B) || !rows(GFE, B) || !rows(*GS, B) || !rows(*GY, B) ||
+      TAB.element_type() != ffi::DataType::F32 || C.element_type() != ffi::DataType::F32)
+    return ffi::Error::InvalidArgument("xs_tail_wm_bwd: operands must be float32");
+  std::vector<void*> p = {S.untyped_data(), Y.untyped_data(), S1.untyped_data(), TAB.untyped_data(), C.untyped_data(),
+                          GS1.untyped_data(), GFE.untyped_data(), GS->untyped_data(), GY->untyped_data()};
+  return launch_wm(true, stream, B, lanes, p);
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XtkTailWmBwd, WmBwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Attr<int32_t>("lanes")
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
 // ---------------------------------------------------------------- second kernel set: the normalized dense layers (xsoma/lnk.py)
 //   xs_ln_fwd  in : U (B, N), BIAS, GAIN, SHIFT (N)            out: A (B, N)
 //   xs_ln_bwd  in : DA, U (B, N), BIAS, GAIN, SHIFT            out: DH (B, N), SCR (blocks, 2, N)
@@ -153,7 +211,9 @@ static CUfunction get_fn2(const char* name) {
         cuDeviceGetAttribute(&ma, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
         cuDeviceGetAttribute(&mi, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
       }
-      if (!compile_ptx(SRC2, PTX2, ma, mi)) return nullptr;
+      if (!compile_ptx(SRC2, PTX2, ma, mi)) {
+        if (ma < 10 || !compile_ptx(SRC2, PTX2, 9, 0)) return nullptr;  // Blackwell forward-compat with CUDA 12.x NVRTC
+      }
     }
     CUmodule m;
     if (cuModuleLoadData(&m, PTX2.c_str()) != CUDA_SUCCESS) { ERR = "xtk: cuModuleLoadData failed (LayerNorm kernels)"; return nullptr; }

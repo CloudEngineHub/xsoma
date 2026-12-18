@@ -29,8 +29,9 @@ import jax.numpy as jnp
 import numpy as np
 
 F32 = jnp.float32
-N = 512  # the width the kernels are written for (every normalized layer of xsoma: world model 3 x 512, policy layer 0)
-CPT = int(os.environ.get("XS_LNK_CPT", "4"))  # columns per thread (N / CPT threads per block, a multiple of 32)
+NS = (512, 384, 256)  # supported normalized layer widths (512: default WM & pi0; 384/256: smaller WM widths)
+N = 512  # default width (for backward compat)
+CPT = int(os.environ.get("XS_LNK_CPT", "4"))  # columns per thread for N=512 (N / CPT threads per block, a multiple of 32)
 RB = int(os.environ.get("XS_LNK_RB", "2"))  # rows per thread block
 T = N // CPT
 KINDS = (("silu", 1e-5, "ln"), ("elu", 1e-6, "ln"), ("silu", 1e-5, "rms"), ("elu", 1e-6, "rms"))  # (activation, epsilon, norm):
@@ -39,142 +40,526 @@ DTS = ("bf16", "f32", "mix")  # types of (u and dh, a and da): both bf16, both f
 _LIB = _ERR = None
 MODE = "none"
 
+
+def _layout(n: int) -> tuple[int, int]:
+    """(CPT, T) for width n: N=512 honors XS_LNK_CPT; 384 and 256 always use 1 warp (32 threads, zero __syncthreads)."""
+    if n == 512:
+        return CPT, 512 // CPT
+    return n // 32, 32
+
 _HEAD = r"""
 typedef unsigned short u16; typedef unsigned int u32;
-#define N @N@
-#define CPT @CPT@
-#define T @T@
 #define RB @RB@
-#define NW @NW@
-#define INVN (1.0f / (float)N)
 __device__ __forceinline__ float ld_f32(const float* p, size_t i) { return p[i]; }
 __device__ __forceinline__ float ld_bf16(const u16* p, size_t i) { return __uint_as_float(((u32)p[i]) << 16); }
 __device__ __forceinline__ void st_f32(float* p, size_t i, float f) { p[i] = f; }
 __device__ __forceinline__ void st_bf16(u16* p, size_t i, float f) {  // round to nearest even, as XLA's convert
+#if __CUDA_ARCH__ >= 800
+  u16 r;
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+  p[i] = r;
+#else
   u32 x = __float_as_uint(f);
   if ((x & 0x7fffffffu) > 0x7f800000u) { p[i] = (u16)((x >> 31) ? 0xffc0u : 0x7fc0u); return; }
   x += 0x7fffu + ((x >> 16) & 1u);
   p[i] = (u16)(x >> 16);
+#endif
+}
+__device__ __forceinline__ u16 f2bf_val(float f) {
+#if __CUDA_ARCH__ >= 800
+  u16 r;
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+  return r;
+#else
+  u32 x = __float_as_uint(f);
+  if ((x & 0x7fffffffu) > 0x7f800000u) return (u16)((x >> 31) ? 0xffc0u : 0x7fc0u);
+  x += 0x7fffu + ((x >> 16) & 1u);
+  return (u16)(x >> 16);
+#endif
+}
+__device__ __forceinline__ void ld_bf16x8(const u16* __restrict__ p, float out[8]) {
+  const uint4 v = *(const uint4*)p;
+  out[0] = __uint_as_float((v.x & 0xffffu) << 16); out[1] = __uint_as_float((v.x >> 16) << 16);
+  out[2] = __uint_as_float((v.y & 0xffffu) << 16); out[3] = __uint_as_float((v.y >> 16) << 16);
+  out[4] = __uint_as_float((v.z & 0xffffu) << 16); out[5] = __uint_as_float((v.z >> 16) << 16);
+  out[6] = __uint_as_float((v.w & 0xffffu) << 16); out[7] = __uint_as_float((v.w >> 16) << 16);
+}
+__device__ __forceinline__ void st_bf16x8(u16* __restrict__ p, const float in[8]) {
+  uint4 v;
+  v.x = (u32)f2bf_val(in[0]) | ((u32)f2bf_val(in[1]) << 16);
+  v.y = (u32)f2bf_val(in[2]) | ((u32)f2bf_val(in[3]) << 16);
+  v.z = (u32)f2bf_val(in[4]) | ((u32)f2bf_val(in[5]) << 16);
+  v.w = (u32)f2bf_val(in[6]) | ((u32)f2bf_val(in[7]) << 16);
+  *(uint4*)p = v;
+}
+__device__ __forceinline__ void ld_f32x8(const float* __restrict__ p, float out[8]) {
+  const float4 a = *(const float4*)p, b = *(const float4*)(p + 4);
+  out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+  out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+}
+__device__ __forceinline__ void st_f32x8(float* __restrict__ p, const float in[8]) {
+  float4 a = {in[0], in[1], in[2], in[3]}, b = {in[4], in[5], in[6], in[7]};
+  *(float4*)p = a;
+  *(float4*)(p + 4) = b;
 }
 __device__ __forceinline__ float wsum(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8); v += __shfl_xor_sync(0xffffffffu, v, 4);
   v += __shfl_xor_sync(0xffffffffu, v, 2); v += __shfl_xor_sync(0xffffffffu, v, 1); return v;
 }
-__device__ __forceinline__ float act_silu(float y) { return y * (1.0f / (1.0f + expf(-y))); }
-__device__ __forceinline__ float dact_silu(float y) { const float s = 1.0f / (1.0f + expf(-y)); return s * (1.0f + y * (1.0f - s)); }
-__device__ __forceinline__ float act_elu(float y) { return y > 0.0f ? y : expm1f(y); }
-__device__ __forceinline__ float dact_elu(float y) { return y > 0.0f ? 1.0f : expf(y); }
-// the sum of one value per thread over the whole thread block (= one row): a warp reduction, then the warps' partial sums
-#if NW > 1
-#define BSUM(v, sh) { v = wsum(v); if (lane == 0) sh[wid] = v; __syncthreads(); v = 0.f; for (int w_ = 0; w_ < NW; ++w_) v += sh[w_]; }
-#define BSUM2(v1, v2, sa, sb) { v1 = wsum(v1); v2 = wsum(v2); if (lane == 0) { sa[wid] = v1; sb[wid] = v2; } __syncthreads(); \
-  v1 = 0.f; v2 = 0.f; for (int w_ = 0; w_ < NW; ++w_) { v1 += sa[w_]; v2 += sb[w_]; } }
+__device__ __forceinline__ float act_silu(float y) {
+#if XFAST
+  return y * __fdividef(1.0f, 1.0f + __expf(-y));
 #else
-#define BSUM(v, sh) { v = wsum(v); }
-#define BSUM2(v1, v2, sa, sb) { v1 = wsum(v1); v2 = wsum(v2); }
+  return y * (1.0f / (1.0f + expf(-y)));
 #endif
+}
+__device__ __forceinline__ float dact_silu(float y) {
+#if XFAST
+  const float s = __fdividef(1.0f, 1.0f + __expf(-y));
+#else
+  const float s = 1.0f / (1.0f + expf(-y));
+#endif
+  return s * (1.0f + y * (1.0f - s));
+}
+__device__ __forceinline__ float act_elu(float y) {
+#if XFAST
+  return y > 0.0f ? y : (__expf(y) - 1.0f);
+#else
+  return y > 0.0f ? y : expm1f(y);
+#endif
+}
+__device__ __forceinline__ float dact_elu(float y) {
+#if XFAST
+  return y > 0.0f ? 1.0f : __expf(y);
+#else
+  return y > 0.0f ? 1.0f : expf(y);
+#endif
+}
+// the sum of one value per thread over the whole thread block (= one row): a warp reduction, then the warps' partial sums
+#define BSUM_M(v, sh, nw) { v = wsum(v); if (lane == 0) sh[wid] = v; __syncthreads(); v = 0.f; for (int w_ = 0; w_ < nw; ++w_) v += sh[w_]; }
+#define BSUM2_M(v1, v2, sa, sb, nw) { v1 = wsum(v1); v2 = wsum(v2); if (lane == 0) { sa[wid] = v1; sb[wid] = v2; } __syncthreads(); \
+  v1 = 0.f; v2 = 0.f; for (int w_ = 0; w_ < nw; ++w_) { v1 += sa[w_]; v2 += sb[w_]; } }
+#define BSUM_1(v, sh) { v = wsum(v); }
+#define BSUM2_1(v1, v2, sa, sb) { v1 = wsum(v1); v2 = wsum(v2); }
 """
 
 _FWD = r"""
 extern "C" __global__ void xl_fwd_@K@(const @IT@* __restrict__ u, const float* __restrict__ bd, const float* __restrict__ g,
     const float* __restrict__ lb, @OT@* __restrict__ a, int B) {
-  __shared__ float s0[NW], s1[NW];
-  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  float bj[CPT], gj[CPT], lj[CPT], h[CPT];
-  for (int c = 0; c < CPT; ++c) { const int j = tid + c * T; bj[c] = bd[j]; gj[c] = g[j]; lj[c] = @LN@ ? lb[j] : 0.f; }
+#if @NW@ > 1
+  __shared__ float s0[@NW@], s1[@NW@];
+#endif
+  const int tid = threadIdx.x;
+#if @NW@ > 1
+  const int lane = tid & 31, wid = tid >> 5;
+#endif
+  const float invn = 1.0f / (float)(@N@);
+  float bj[@CPT@], gj[@CPT@], h[@CPT@];
+#if @LN@
+  float lj[@CPT@];
+#endif
+#if @VEC8@
+  const int col0 = tid * @CPT@;
+  #pragma unroll
+  for (int v = 0; v < @CPT@ / 8; ++v) {
+    ld_f32x8(bd + col0 + v * 8, bj + v * 8);
+    ld_f32x8(g + col0 + v * 8, gj + v * 8);
+#if @LN@
+    ld_f32x8(lb + col0 + v * 8, lj + v * 8);
+#endif
+  }
   const int r0 = blockIdx.x * RB;
   for (int k = 0; k < RB; ++k) {
     const int row = r0 + k;
     if (row >= B) break;
-    const size_t base = (size_t)row * N + tid;
+    const size_t base = (size_t)row * @N@ + col0;
+    #pragma unroll
+    for (int v = 0; v < @CPT@ / 8; ++v) ld_bf16x8(u + base + v * 8, h + v * 8);
+#if @LN@
     float t = 0.f;
-    for (int c = 0; c < CPT; ++c) { h[c] = ld_@ID@(u, base + c * T) + bj[c]; t += h[c]; }
-    if (@LN@) {  // LayerNorm: the mean pass (RMSNorm has none)
-      BSUM(t, s0)
-      const float mu = t * INVN;
-      for (int c = 0; c < CPT; ++c) h[c] -= mu;
-    }
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] += bj[c]; t += h[c]; }
+#if @NW@ > 1
+    BSUM_M(t, s0, @NW@)
+#else
+    BSUM_1(t, s0)
+#endif
+    const float mu = t * invn;
     t = 0.f;
-    for (int c = 0; c < CPT; ++c) t += h[c] * h[c];
-    BSUM(t, s1)
-    const float rs = 1.0f / sqrtf(t * INVN + @EPS@);
-    for (int c = 0; c < CPT; ++c) st_@OD@(a, base + c * T, act_@ACT@(h[c] * rs * gj[c] + lj[c]));
-    // RMSNorm has no mean-pass barrier before the next row reuses s1.
-    if (!@LN@ && RB > 1) __syncthreads();
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] -= mu; t += h[c] * h[c]; }
+#else
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] += bj[c]; t += h[c] * h[c]; }
+#endif
+#if @NW@ > 1
+    BSUM_M(t, s1, @NW@)
+#else
+    BSUM_1(t, s1)
+#endif
+#if XFAST
+    const float rs = rsqrtf(t * invn + @EPS@);
+#else
+    const float rs = 1.0f / sqrtf(t * invn + @EPS@);
+#endif
+    float ov[@CPT@];
+#if @LN@
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) ov[c] = act_@ACT@(h[c] * rs * gj[c] + lj[c]);
+#else
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) ov[c] = act_@ACT@(h[c] * rs * gj[c]);
+#endif
+    #pragma unroll
+    for (int v = 0; v < @CPT@ / 8; ++v) st_bf16x8(a + base + v * 8, ov + v * 8);
+#if @NW@ > 1
+    if (RB > 1) __syncthreads();
+#endif
   }
+#else
+  #pragma unroll
+  for (int c = 0; c < @CPT@; ++c) {
+    const int j = tid + c * @T@;
+    bj[c] = bd[j]; gj[c] = g[j];
+#if @LN@
+    lj[c] = lb[j];
+#endif
+  }
+  const int r0 = blockIdx.x * RB;
+  for (int k = 0; k < RB; ++k) {
+    const int row = r0 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * @N@ + tid;
+#if @LN@
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] = ld_@ID@(u, base + c * @T@) + bj[c]; t += h[c]; }
+#if @NW@ > 1
+    BSUM_M(t, s0, @NW@)
+#else
+    BSUM_1(t, s0)
+#endif
+    const float mu = t * invn;
+    t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] -= mu; t += h[c] * h[c]; }
+#else
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] = ld_@ID@(u, base + c * @T@) + bj[c]; t += h[c] * h[c]; }
+#endif
+#if @NW@ > 1
+    BSUM_M(t, s1, @NW@)
+#else
+    BSUM_1(t, s1)
+#endif
+#if XFAST
+    const float rs = rsqrtf(t * invn + @EPS@);
+#else
+    const float rs = 1.0f / sqrtf(t * invn + @EPS@);
+#endif
+#if @LN@
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) st_@OD@(a, base + c * @T@, act_@ACT@(h[c] * rs * gj[c] + lj[c]));
+#else
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) st_@OD@(a, base + c * @T@, act_@ACT@(h[c] * rs * gj[c]));
+#if @NW@ > 1
+    if (RB > 1) __syncthreads();
+#endif
+#endif
+  }
+#endif
 }
 """
 
 _BWD = r"""
 extern "C" __global__ void xl_bwd_@K@(const @OT@* __restrict__ da, const @IT@* __restrict__ u, const float* __restrict__ bd,
     const float* __restrict__ g, const float* __restrict__ lb, @IT@* __restrict__ dh, float* __restrict__ scr, int B) {
-  __shared__ float s0[NW], s1[NW], s2[NW], s3[NW];
-  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  float bj[CPT], gj[CPT], lj[CPT], h[CPT], dz[CPT], ag[CPT], ab[CPT];
-  for (int c = 0; c < CPT; ++c) { const int j = tid + c * T; bj[c] = bd[j]; gj[c] = g[j]; lj[c] = @LN@ ? lb[j] : 0.f; ag[c] = 0.f; ab[c] = 0.f; }
+#if @NW@ > 1
+  __shared__ float s0[@NW@], s1[@NW@], s2[@NW@], s3[@NW@];
+#endif
+  const int tid = threadIdx.x;
+#if @NW@ > 1
+  const int lane = tid & 31, wid = tid >> 5;
+#endif
+  const float invn = 1.0f / (float)(@N@);
+  float bj[@CPT@], gj[@CPT@], h[@CPT@], dz[@CPT@];
+#if @LN@
+  float lj[@CPT@];
+#endif
+#if @SUMS@
+  float ag[@CPT@];
+#if @LN@
+  float ab[@CPT@];
+#endif
+#endif
+#if @VEC8@
+  const int col0 = tid * @CPT@;
+  #pragma unroll
+  for (int v = 0; v < @CPT@ / 8; ++v) {
+    ld_f32x8(bd + col0 + v * 8, bj + v * 8);
+    ld_f32x8(g + col0 + v * 8, gj + v * 8);
+#if @LN@
+    ld_f32x8(lb + col0 + v * 8, lj + v * 8);
+#endif
+  }
+#if @SUMS@
+  #pragma unroll
+  for (int c = 0; c < @CPT@; ++c) {
+    ag[c] = 0.f;
+#if @LN@
+    ab[c] = 0.f;
+#endif
+  }
+#endif
   const int r0 = blockIdx.x * RB;
   for (int k = 0; k < RB; ++k) {
     const int row = r0 + k;
     if (row >= B) break;
-    const size_t base = (size_t)row * N + tid;
-    float t = 0.f;
-    for (int c = 0; c < CPT; ++c) { h[c] = ld_@ID@(u, base + c * T) + bj[c]; t += h[c]; }
-    if (@LN@) {
-      BSUM(t, s0)
-      const float mu = t * INVN;
-      for (int c = 0; c < CPT; ++c) h[c] -= mu;
+    const size_t base = (size_t)row * @N@ + col0;
+    float dv[@CPT@], ov[@CPT@];
+    #pragma unroll
+    for (int v = 0; v < @CPT@ / 8; ++v) {
+      ld_bf16x8(u + base + v * 8, h + v * 8);
+      ld_bf16x8(da + base + v * 8, dv + v * 8);
     }
+#if @LN@
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] += bj[c]; t += h[c]; }
+#if @NW@ > 1
+    BSUM_M(t, s0, @NW@)
+#else
+    BSUM_1(t, s0)
+#endif
+    const float mu = t * invn;
     t = 0.f;
-    for (int c = 0; c < CPT; ++c) t += h[c] * h[c];
-    BSUM(t, s1)
-    const float rs = 1.0f / sqrtf(t * INVN + @EPS@);
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] -= mu; t += h[c] * h[c]; }
+#else
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] += bj[c]; t += h[c] * h[c]; }
+#endif
+#if @NW@ > 1
+    BSUM_M(t, s1, @NW@)
+#else
+    BSUM_1(t, s1)
+#endif
+#if XFAST
+    const float rs = rsqrtf(t * invn + @EPS@);
+#else
+    const float rs = 1.0f / sqrtf(t * invn + @EPS@);
+#endif
+#if @LN@
     float t1 = 0.f, t2 = 0.f;
-    for (int c = 0; c < CPT; ++c) {
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
       const float xh = h[c] * rs;
-      dz[c] = ld_@OD@(da, base + c * T) * dact_@ACT@(xh * gj[c] + lj[c]);
+      dz[c] = dv[c] * dact_@ACT@(xh * gj[c] + lj[c]);
       const float dx = dz[c] * gj[c];
       h[c] = xh; t1 += dx; t2 += dx * xh;
     }
-    BSUM2(t1, t2, s2, s3)
-    const float m1 = @LN@ ? t1 * INVN : 0.f, m2 = t2 * INVN;  // RMSNorm: no mean pass, so no m1 term
-    for (int c = 0; c < CPT; ++c) {
-      st_@ID@(dh, base + c * T, rs * (dz[c] * gj[c] - m1 - h[c] * m2));
+#if @NW@ > 1
+    BSUM2_M(t1, t2, s2, s3, @NW@)
+#else
+    BSUM2_1(t1, t2, s2, s3)
+#endif
+    const float m1 = t1 * invn, m2 = t2 * invn;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      ov[c] = rs * (dz[c] * gj[c] - m1 - h[c] * m2);
+#if @SUMS@
       ag[c] += dz[c] * h[c]; ab[c] += dz[c];
+#endif
     }
+#else
+    float t2 = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      const float xh = h[c] * rs;
+      dz[c] = dv[c] * dact_@ACT@(xh * gj[c]);
+      const float dx = dz[c] * gj[c];
+      h[c] = xh; t2 += dx * xh;
+    }
+#if @NW@ > 1
+    BSUM_M(t2, s2, @NW@)
+#else
+    BSUM_1(t2, s2)
+#endif
+    const float m2 = t2 * invn;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      ov[c] = rs * (dz[c] * gj[c] - h[c] * m2);
+#if @SUMS@
+      ag[c] += dz[c] * h[c];
+#endif
+    }
+#endif
+    #pragma unroll
+    for (int v = 0; v < @CPT@ / 8; ++v) st_bf16x8(dh + base + v * 8, ov + v * 8);
+#if @NW@ > 1
+    if (RB > 1) __syncthreads();
+#endif
   }
-  if (@SUMS@) {
-    float* p = scr + (size_t)blockIdx.x * 2 * N + tid;
-    for (int c = 0; c < CPT; ++c) { p[c * T] = ag[c]; p[N + c * T] = ab[c]; }
+#if @SUMS@
+  float* p = scr + (size_t)blockIdx.x * 2 * @N@ + col0;
+  #pragma unroll
+  for (int v = 0; v < @CPT@ / 8; ++v) {
+    st_f32x8(p + v * 8, ag + v * 8);
+#if @LN@
+    st_f32x8(p + @N@ + v * 8, ab + v * 8);
+#endif
   }
+#endif
+#else
+  #pragma unroll
+  for (int c = 0; c < @CPT@; ++c) {
+    const int j = tid + c * @T@;
+    bj[c] = bd[j]; gj[c] = g[j];
+#if @LN@
+    lj[c] = lb[j];
+#endif
+#if @SUMS@
+    ag[c] = 0.f;
+#if @LN@
+    ab[c] = 0.f;
+#endif
+#endif
+  }
+  const int r0 = blockIdx.x * RB;
+  for (int k = 0; k < RB; ++k) {
+    const int row = r0 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * @N@ + tid;
+#if @LN@
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] = ld_@ID@(u, base + c * @T@) + bj[c]; t += h[c]; }
+#if @NW@ > 1
+    BSUM_M(t, s0, @NW@)
+#else
+    BSUM_1(t, s0)
+#endif
+    const float mu = t * invn;
+    t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] -= mu; t += h[c] * h[c]; }
+#else
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) { h[c] = ld_@ID@(u, base + c * @T@) + bj[c]; t += h[c] * h[c]; }
+#endif
+#if @NW@ > 1
+    BSUM_M(t, s1, @NW@)
+#else
+    BSUM_1(t, s1)
+#endif
+#if XFAST
+    const float rs = rsqrtf(t * invn + @EPS@);
+#else
+    const float rs = 1.0f / sqrtf(t * invn + @EPS@);
+#endif
+#if @LN@
+    float t1 = 0.f, t2 = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      const float xh = h[c] * rs;
+      dz[c] = ld_@OD@(da, base + c * @T@) * dact_@ACT@(xh * gj[c] + lj[c]);
+      const float dx = dz[c] * gj[c];
+      h[c] = xh; t1 += dx; t2 += dx * xh;
+    }
+#if @NW@ > 1
+    BSUM2_M(t1, t2, s2, s3, @NW@)
+#else
+    BSUM2_1(t1, t2, s2, s3)
+#endif
+    const float m1 = t1 * invn, m2 = t2 * invn;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      st_@ID@(dh, base + c * @T@, rs * (dz[c] * gj[c] - m1 - h[c] * m2));
+#if @SUMS@
+      ag[c] += dz[c] * h[c]; ab[c] += dz[c];
+#endif
+    }
+#else
+    float t2 = 0.f;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      const float xh = h[c] * rs;
+      dz[c] = ld_@OD@(da, base + c * @T@) * dact_@ACT@(xh * gj[c]);
+      const float dx = dz[c] * gj[c];
+      h[c] = xh; t2 += dx * xh;
+    }
+#if @NW@ > 1
+    BSUM_M(t2, s2, @NW@)
+#else
+    BSUM_1(t2, s2)
+#endif
+    const float m2 = t2 * invn;
+    #pragma unroll
+    for (int c = 0; c < @CPT@; ++c) {
+      st_@ID@(dh, base + c * @T@, rs * (dz[c] * gj[c] - h[c] * m2));
+#if @SUMS@
+      ag[c] += dz[c] * h[c];
+#endif
+    }
+#if @NW@ > 1
+    if (RB > 1) __syncthreads();
+#endif
+#endif
+  }
+#if @SUMS@
+  float* p = scr + (size_t)blockIdx.x * 2 * @N@ + tid;
+  #pragma unroll
+  for (int c = 0; c < @CPT@; ++c) {
+    p[c * @T@] = ag[c];
+#if @LN@
+    p[@N@ + c * @T@] = ab[c];
+#endif
+  }
+#endif
+#endif
 }
 """
 
 
-def kid_of(kind: str, eps: float, dt: str, sums: bool, norm: str = "ln") -> int | None:
-    """The number of the kernel pair for an activation, epsilon, array type, with or without the column sums, and the norm."""
+def kid_of(kind: str, eps: float, dt: str, sums: bool, norm: str = "ln", n: int = 512) -> int | None:
+    """The number of the kernel pair for an activation, epsilon, array type, with or without the column sums, norm, and width n."""
+    if n not in NS:
+        return None
+    base = NS.index(n) * len(KINDS) * len(DTS) * 2
     for i, (k, e, nm) in enumerate(KINDS):
         if k == kind and abs(e - float(eps)) < 1e-12 and nm == norm and dt in DTS:
-            return (i * len(DTS) + DTS.index(dt)) * 2 + int(bool(sums))
+            return base + (i * len(DTS) + DTS.index(dt)) * 2 + int(bool(sums))
     return None
 
 
 def c_text() -> str:
-    """The CUDA C text of all kernel pairs."""
+    """The CUDA C text of all kernel pairs across supported widths NS."""
     assert N % CPT == 0 and T % 32 == 0 and 32 <= T <= 1024 and RB >= 1, f"XS_LNK_CPT={CPT}: N / CPT must be a multiple of 32"
     ctype = {"bf16": "u16", "f32": "float"}
     io = {"bf16": ("bf16", "bf16"), "f32": ("f32", "f32"), "mix": ("f32", "bf16")}
-    parts = [_HEAD.replace("@N@", str(N)).replace("@CPT@", str(CPT)).replace("@T@", str(T)).replace("@RB@", str(RB)).replace("@NW@", str(T // 32))]
-    for kind, eps, norm in KINDS:
-        for dt in DTS:
-            for sums in (0, 1):
-                rep = {"@K@": str(kid_of(kind, eps, dt, sums, norm)), "@IT@": ctype[io[dt][0]], "@OT@": ctype[io[dt][1]], "@ID@": io[dt][0], "@OD@": io[dt][1],
-                       "@ACT@": kind, "@EPS@": repr(float(eps)) + "f", "@SUMS@": str(sums), "@LN@": str(int(norm == "ln"))}  # fmt: skip
-                for tpl in (_FWD, _BWD):
-                    for a, b in rep.items():
-                        tpl = tpl.replace(a, b)
-                    parts.append(tpl)
-    # the layout constants get the prefix X in the C text (short macro names could meet names of the CUDA headers)
-    return re.sub(r"\b(N|CPT|T|RB|NW|INVN)\b", r"X\1", "".join(parts))
+    fast_math = int(os.environ.get("XS_LNK_FAST", "0"))  # 1: __expf / __fdividef / rsqrtf (matches xmimic xm_rms_silu)
+    use_vec = int(os.environ.get("XS_LNK_VEC", "0"))  # 1: 128-bit uint4 (8 x bf16) vectorized loads/stores when cpt % 8 == 0
+    parts = [f"#define XFAST {fast_math}\n" + _HEAD.replace("@RB@", str(RB))]
+    for n in NS:
+        cpt, th = _layout(n)
+        for kind, eps, norm in KINDS:
+            for dt in DTS:
+                vec8 = int(bool(use_vec and dt == "bf16" and cpt % 8 == 0))
+                for sums in (0, 1):
+                    rep = {"@K@": str(kid_of(kind, eps, dt, sums, norm, n)), "@N@": str(n), "@CPT@": str(cpt), "@T@": str(th), "@NW@": str(th // 32),
+                           "@IT@": ctype[io[dt][0]], "@OT@": ctype[io[dt][1]], "@ID@": io[dt][0], "@OD@": io[dt][1],
+                           "@ACT@": kind, "@EPS@": repr(float(eps)) + "f", "@SUMS@": str(sums), "@LN@": str(int(norm == "ln")), "@VEC8@": str(vec8)}  # fmt: skip
+                    for tpl in (_FWD, _BWD):
+                        for a, b in rep.items():
+                            tpl = tpl.replace(a, b)
+                        parts.append(tpl)
+    # the layout constant RB gets the prefix X in the C text
+    return re.sub(r"\b(RB)\b", r"X\1", "".join(parts))
 
 
 def _load():
@@ -242,7 +627,7 @@ def _dt(u_dtype, a_dtype) -> str | None:
 
 def ok(kind, eps, n, u_dtype, a_dtype, norm="ln") -> bool:
     """Can the kernels serve a layer of width n whose GEMM output has type u_dtype and whose activation leaves as a_dtype?"""
-    if not (n == N and _dt(u_dtype, a_dtype) is not None and kid_of(kind, eps, _dt(u_dtype, a_dtype), False, norm) is not None):
+    if not (n in NS and _dt(u_dtype, a_dtype) is not None and kid_of(kind, eps, _dt(u_dtype, a_dtype), False, norm, n) is not None):
         return False
     if not available():
         raise RuntimeError("--lnk 1 needs native/bin/libxtk.so on a GPU (bash native/build_xtk.sh): " + why_not())
@@ -250,12 +635,15 @@ def ok(kind, eps, n, u_dtype, a_dtype, norm="ln") -> bool:
 
 
 def _fwd(kid, u, b, g, lb, a_dtype):
-    return jax.ffi.ffi_call("xs_ln_fwd", jax.ShapeDtypeStruct(u.shape, a_dtype))(u, b, g, lb, kid=np.int32(kid), rb=np.int32(RB), threads=np.int32(T))
+    _, th = _layout(int(u.shape[1]))
+    return jax.ffi.ffi_call("xs_ln_fwd", jax.ShapeDtypeStruct(u.shape, a_dtype))(u, b, g, lb, kid=np.int32(kid), rb=np.int32(RB), threads=np.int32(th))
 
 
 def _bwd(kid, sums, da, u, b, g, lb):
+    n = int(u.shape[1])
+    _, th = _layout(n)
     sds, nb = jax.ShapeDtypeStruct, (-(-u.shape[0] // RB) if sums else 1)
-    return jax.ffi.ffi_call("xs_ln_bwd", (sds(u.shape, u.dtype), sds((nb, 2, N), F32)))(da, u, b, g, lb, kid=np.int32(kid), rb=np.int32(RB), threads=np.int32(T))
+    return jax.ffi.ffi_call("xs_ln_bwd", (sds(u.shape, u.dtype), sds((nb, 2, n), F32)))(da, u, b, g, lb, kid=np.int32(kid), rb=np.int32(RB), threads=np.int32(th))
 
 
 @functools.lru_cache(maxsize=None)
@@ -287,7 +675,7 @@ def ln_act(kind, eps, u, tap, b, g, lb, sums: bool, a_dtype, norm="ln"):
     norm="rms": a = a_dtype(act(RMSNorm(f32(u) + b) * g)), lb is None (the kernel never reads its shift pointer).
     `tap` (zeros of u's shape and type, or None) receives the cotangent of u as well (fast.dense's tap for the deferred weight
     gradients). sums=False: the gain and shift gradients are NOT computed (zeros): only for stop-gradient'ed gain and shift."""
-    kid = kid_of(kind, eps, _dt(u.dtype, a_dtype), sums, norm)
+    kid = kid_of(kind, eps, _dt(u.dtype, a_dtype), sums, norm, int(u.shape[1]))
     b, g = b.astype(F32), g.astype(F32)
     lb = jax.lax.stop_gradient(g) if lb is None else lb.astype(F32)  # RMSNorm: any valid pointer, its cotangent is dropped
     f = _op(kid, bool(sums), tap is not None, jnp.dtype(a_dtype).name)

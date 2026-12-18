@@ -46,6 +46,8 @@ KP = np.asarray([g[0] for g in _GAINS], np.float32)
 KD = np.asarray([g[1] for g in _GAINS], np.float32)
 # torque limits (N m) in Holosoma's config; the MJCF's motors clamp the hip roll to 88 on top of this (see sim.py)
 EFFORT = np.asarray([88, 139, 88, 139, 50, 50] * 2 + [88, 50, 50] + [25, 25, 25, 25, 25, 5, 5] * 2, np.float32)
+# no-load motor angular speeds (rad/s) for optional asymmetric DC torque-speed roll-off (--speed_limit 1)
+VMAX = np.asarray([32, 20, 32, 20, 37, 37] * 2 + [32, 37, 37] + [37, 37, 37, 37, 37, 22, 22] * 2, np.float32)
 ACTION_SCALE, ACTION_CLIP = 0.25, 100.0  # joint target = DEFAULT_Q + ACTION_SCALE * action; the action is clipped first
 SIM_DT, DECIMATION = 0.005, 4  # physics step, and physics steps per policy step
 DT = SIM_DT * DECIMATION  # 50 Hz policy
@@ -72,11 +74,26 @@ class Robot(NamedTuple):
     feet_R: jax.Array  # (N, 2, 3, 3) rotations of the ankle-roll links
 
 
-def torques(q, qd, a_applied, kp_scale, kd_scale):
-    """PD torques of one 5 ms physics substep (spec 1.5): kp_scale * KP * (target - q) - kd_scale * KD * qd, clipped to the
-    effort limits. The joint target is q0 + 0.25 a, with q0 the default pose."""
+def torques(q, qd, a_applied, kp_scale, kd_scale, speed_limit: bool = False):
+    """PD torques of one 5 ms physics substep (spec 1.5): kp_scale * KP * (target - q) - kd_scale * KD * qd, clipped to
+    the effort limits. With ``speed_limit=True``, applies an asymmetric DC motor torque-speed roll-off on motoring torque
+    while preserving full regenerative braking torque."""
     tau = kp_scale * KP * (ACTION_SCALE * a_applied + DEFAULT_Q - q) - kd_scale * KD * qd
+    if speed_limit:
+        vspan = 0.5 * VMAX
+        lim_hi = EFFORT * jnp.clip((VMAX - qd) / vspan, 0.0, 1.0)
+        lim_lo = -EFFORT * jnp.clip((VMAX + qd) / vspan, 0.0, 1.0)
+        return jnp.clip(tau, lim_lo, lim_hi)
     return jnp.clip(tau, -EFFORT, EFFORT)
+
+
+def delay_blend(delay_sub, a, a_last, a_prev2):
+    """Exact substep-averaged effective action for substep delay in 0..2*DECIMATION (differentiable in BPTT)."""
+    d = delay_sub.astype(jnp.float32)[..., None] / float(DECIMATION)
+    w0 = jnp.clip(1.0 - d, 0.0, 1.0)
+    w2 = jnp.clip(d - 1.0, 0.0, 1.0)
+    w1 = 1.0 - w0 - w2
+    return w0 * a + w1 * a_last + w2 * a_prev2
 
 
 # ------------------------------------------------------------------ commands and gait (spec 5)
@@ -222,6 +239,32 @@ def weighted(terms, cfg: RewardCfg, penalty_scale):
 def reward(terms, cfg: RewardCfg, penalty_scale):
     """The reward of one step: the sum of the weighted terms."""
     return sum(weighted(terms, cfg, penalty_scale).values())
+
+
+def imag_return(r, d, alive_before, disc, term_credit=-1.0):
+    """Preserve hard rewards. term_credit: -1 original, >=0 replace first-death continuation by term_credit,
+    -2 exact positive-continuation gate (detach negative continuations only, bitwise identical forward)."""
+    if term_credit == -1.0 or (term_credit < 0.0 and term_credit != -2.0):
+        return (disc * alive_before * r).sum(0)
+    sg = jax.lax.stop_gradient
+    if term_credit == -2.0:
+        deaths = jnp.cumsum((d > 0.5).astype(jnp.int32), 0)
+        deaths_before = jnp.concatenate((jnp.zeros_like(deaths[:1]), deaths[:-1]), 0)
+        post_cont = (((deaths_before == 1).astype(r.dtype)) * disc * r).sum(0)
+        w_r = disc * alive_before * r
+        rem_alive = jnp.cumsum(w_r[::-1], 0)[::-1] - w_r
+        d_eff = jnp.where((d > 0.5) | (sg(rem_alive) > 0.0), d, sg(d))
+        alive_e = jnp.cumprod(1.0 - d_eff, 0)
+        ab_e = jnp.concatenate((jnp.ones_like(alive_e[:1]), alive_e[:-1]), 0)
+        dead = ab_e < 0.5
+        proxy = sg(jnp.where(dead, jnp.where(post_cont[None] > 0.0, r, 0.0), r))
+        b = sg(ab_e)
+        return (disc * (b * r + (ab_e - b) * proxy)).sum(axis=0)
+    dead = alive_before < 0.5
+    first = dead & ~jnp.concatenate((jnp.zeros_like(dead[:1]), dead[:-1]), axis=0)
+    proxy = sg(jnp.where(dead, term_credit * first.astype(r.dtype), r))
+    b = sg(alive_before)
+    return (disc * (b * r + (alive_before - b) * proxy)).sum(axis=0)
 
 
 def dense_tracking(v_b, w_b, cmd, gain, w_lin, w_ang, scale, cur):

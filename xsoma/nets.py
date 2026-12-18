@@ -84,7 +84,7 @@ def rn_update(st, x, max_count: float = 2e8, weights=None):
     delta = m - st["mean"]
     mean = st["mean"] + delta * n / tot
     var = (st["var"] * cnt + v * n + delta**2 * cnt * n / tot) / tot
-    live = cnt < max_count
+    live = (cnt < max_count) & jnp.all(jnp.isfinite(mean)) & jnp.all(jnp.isfinite(var))
     return {"mean": jnp.where(live, mean, st["mean"]), "var": jnp.where(live, var, st["var"]), "count": jnp.where(live, tot, cnt)}
 
 

@@ -66,10 +66,11 @@ def consts_of(xs) -> tailgen.Consts:
         J=task.J, DT=float(task.DT), DRIFT_W=float(nets.DRIFT_W), x0=float(sim.x0), hs=float(sim.hs), order=order,
         parent={b: int(kin.parent[b]) for b in order}, pos={b: f(kin.pos[b]) for b in order},
         rot={b: [f(kin.rot[b][i]) for i in range(3)] for b in order}, axis={b: (f(kin.axis[b]) if kin.col[b] >= 0 else None) for b in order},
-        col={b: int(kin.col[b]) for b in order}, out=[int(b) for b in kin.out], maxsplit=int(os.environ.get("XS_TAIL_SPLIT", "2")), solesplit=int(os.environ.get("XS_TAIL_SOLES", "1")),
+        col={b: int(kin.col[b]) for b in order}, out=[int(b) for b in kin.out], maxsplit=int(os.environ.get("XS_TAIL_SPLIT", "2")), solesplit=int(os.environ.get("XS_TAIL_SOLES", "1")), sole_bias=int(os.environ.get("XS_TAIL_SOLE_BIAS", "0")),
         coll_frame=[int(x) for x in sim.coll_frame], coll_local=[f(x) for x in sim.coll_local], coll_radius=f(sim.coll_radius),
         sole_frame=[int(x) for x in sim.sole_frame], sole_local=[f(x) for x in sim.sole_local], sole_radius=f(sim.sole_radius),
         rcfg={k: float(v) for k, v in dataclasses.asdict(sim.reward_cfg).items()}, term_tau=float(xs.cfg.term_tau),
+        track_dense=float(xs.cfg.track_dense), close_feet_st=float(xs.cfg.close_feet_st), cur_init=float(sim.curriculum_cfg.initial), cur_max=float(sim.curriculum_cfg.max),
         default_q=f(task.DEFAULT_Q), pose_w=f(task.POSE_W))  # fmt: skip
 
 
@@ -97,7 +98,7 @@ def _load(xs):
         lib.xtk_set_source.argtypes = [ctypes.c_char_p]
         lib.xtk_last_error.restype = ctypes.c_char_p
         lib.xtk_set_source(text.encode())
-        for name, sym in (("xs_tail_fwd", lib.XtkTailFwd), ("xs_tail_bwd", lib.XtkTailBwd)):
+        for name, sym in (("xs_tail_fwd", lib.XtkTailFwd), ("xs_tail_bwd", lib.XtkTailBwd), ("xs_tail_wm_fwd", lib.XtkTailWmFwd), ("xs_tail_wm_bwd", lib.XtkTailWmBwd)):
             if os.environ.get("XS_TAIL_NOCB", "0") == "1":
                 jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(sym), platform="CUDA")
                 MODE = "plain"
@@ -166,3 +167,38 @@ def make(xs):
     core = jax.custom_vjp(lambda S, y, a, a_last, cx, aux: fwd(S, y, a, a_last, cx, *aux)[:4])
     core.defvjp(core_fwd, core_bwd)
     return lambda S, y, a, a_last, cx, aux: core(S, y.astype(F32), a.astype(F32), a_last.astype(F32), cx, aux)
+
+
+def wm_fwd(S, y, tab, C):
+    """(S1, Fe) of the lightweight world-model tail kernel (zero colliders, zero arms, zero reward/termination)."""
+    B, K, sds = S.shape[0], _K, jax.ShapeDtypeStruct
+    out = (sds((B, K.NS), F32), sds((B, K.nF), F32))
+    return jax.ffi.ffi_call("xs_tail_wm_fwd", out)(S, y, tab, C, lanes=np.int32(K.L_wm))
+
+
+def wm_bwd(S, y, S1, tab, C, gS1, gFe):
+    """(dS, dy) of the lightweight world-model tail kernel."""
+    B, K, sds = S.shape[0], _K, jax.ShapeDtypeStruct
+    out = (sds((B, K.NS), F32), sds((B, K.NY), F32))
+    return jax.ffi.ffi_call("xs_tail_wm_bwd", out)(S, y, S1, tab, C, gS1, gFe, lanes=np.int32(K.L_wm))
+
+
+def make_wm(xs):
+    """tail_wm(S, y, (tab, C)) -> (S1, Fe) with lightweight WM kernels and backward pass."""
+    if not available(xs):
+        raise RuntimeError("--kin 5 needs native/bin/libxtk.so on a GPU (bash native/build_xtk.sh): " + why_not())
+
+    def core_fwd(S, y, aux):
+        tab, C = aux
+        S1, Fe = wm_fwd(S, y, tab, C)
+        return (S1, Fe), (S, y, aux, S1)
+
+    def core_bwd(res, ct):
+        S, y, aux, S1 = res
+        tab, C = aux
+        gS, gy = wm_bwd(S, y, S1, tab, C, *ct)
+        return gS, gy, jax.tree.map(jnp.zeros_like, aux)
+
+    core = jax.custom_vjp(lambda S, y, aux: wm_fwd(S, y, *aux))
+    core.defvjp(core_fwd, core_bwd)
+    return lambda S, y, aux: core(S, y.astype(F32), aux)

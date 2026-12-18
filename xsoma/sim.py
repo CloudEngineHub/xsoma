@@ -74,6 +74,13 @@ class SimCfg:
     nabla_nconmax: int = 96  # NablaEngine: contacts PER WORLD. Its capacity is per world, not a shared pool of N x nconmax, so it
     nabla_njmax: int = 576  # does not follow nconmax / njmax (the pools 32 / 320 of a MuJoCo Warp run end NablaEngine with an
     #                         illegal memory access, MEASURED on H200). The capacity does not change the step time (MEASURED).
+    # ---- opt-in sim2real knobs (defaults = exact published behavior, zero overhead)
+    delay_max_substeps: int = 0  # 0: stock {0, 1} policy-step delay; >0: substep-exact U{0..N} substeps (6 = 0..30 ms)
+    speed_limit: int = 0  # 1: asymmetric DC motor torque-speed roll-off in task.torques
+    track_prev2: bool = False  # carry a_prev2 in State (auto-enabled when delay_max_substeps > 4 or w_action_jerk != 0)
+    gain_scale: tuple[float, float] = task.GAIN_SCALE  # per-episode kp/kd DR range
+    friction_range: tuple[float, float] = task.FRICTION  # setup friction DR range
+    mass_scale: tuple[float, float] = task.MASS_SCALE  # setup link mass/inertia DR range
 
 
 wp.config.log_level = wp.LOG_WARNING  # no line per loaded MuJoCo Warp kernel
@@ -135,6 +142,7 @@ class State(NamedTuple):
     avg_len: jax.Array  # () average episode length of the curriculum
     ep_sums: jax.Array  # (N, len(task.TERMS)) running episode sums of the weighted reward terms
     key: jax.Array  # random key, split anew in every step
+    a_prev2: jax.Array | None = None  # optional (N, J) two-step-old action (0 pytree leaves when None)
 
 
 class Transition(NamedTuple):
@@ -329,16 +337,26 @@ class Sim:
         assert sum(self.nb_lay[k][1] for k in order) == self.nb_com_words
         return jnp.concatenate([cols[k].astype(jnp.float32) for k in order], -1)
 
-    def physics_nabla(self, world: World, data, target, kp, kd):
+    def physics_nabla(self, world: World, data, target, kp, kd, a_seq=None, delay_sub=None):
         """`physics` with NablaEngine: DECIMATION engine calls of one substep each, the PD torques recomputed before each one.
         Returns the data, the (N, n, 3) net contact force on each termination collider after the last substep (as
         `collider_forces`), and the share of the contact capacity in use."""
         ffi, it = self.nb_ffi, self.cfg.iterations
+        slim = bool(self.cfg.speed_limit)
+        dmax = self.cfg.delay_max_substeps
         mu, com = world.geom_friction[:, 0, 0], self._nabla_com(world)
         q, v, w = data.qpos, data.qvel, data.qacc_warmstart
-        for _ in range(task.DECIMATION - 1):
-            q, v, w = ffi.step(q, v, w, task.torques(q[:, 7:], v[:, 6:], target, kp, kd), mu, com, iterations=it, substeps=1)
-        q, v, w, con = ffi.step(q, v, w, task.torques(q[:, 7:], v[:, 6:], target, kp, kd), mu, com, iterations=it, substeps=1, contacts=True)
+
+        def _tgt(sub):
+            if dmax <= 0:
+                return target
+            a_c, a_1, a_2 = a_seq
+            return jnp.clip(jnp.where(delay_sub[:, None] <= sub, a_c, jnp.where(delay_sub[:, None] <= sub + task.DECIMATION, a_1, a_2)),
+                            -task.ACTION_CLIP, task.ACTION_CLIP)
+
+        for sub in range(task.DECIMATION - 1):
+            q, v, w = ffi.step(q, v, w, task.torques(q[:, 7:], v[:, 6:], _tgt(sub), kp, kd, speed_limit=slim), mu, com, iterations=it, substeps=1)
+        q, v, w, con = ffi.step(q, v, w, task.torques(q[:, 7:], v[:, 6:], _tgt(task.DECIMATION - 1), kp, kd, speed_limit=slim), mu, com, iterations=it, substeps=1, contacts=True)
         tab = ffi.contact_table(con)
         slot = jnp.asarray(self.nb_pair_slot)[jnp.clip(tab["pair"], 0, len(self.nb_pair_slot) - 1)]
         on = jax.nn.one_hot(jnp.where(tab["valid"], slot, -1), len(self.collider_geoms), dtype=jnp.float32)  # (N, maxcon, n)
@@ -380,13 +398,13 @@ class Sim:
         tile = lambda x: jnp.tile(jnp.asarray(x, jnp.float32)[None], (N,) + (1,) * np.ndim(x))  # noqa: E731
         mass, inertia, ipos = tile(m.body_mass), tile(m.body_inertia), tile(m.body_ipos)
         ids, torso = self.mass_ids, self.torso
-        s = jax.random.uniform(k_link, (N, len(ids)), minval=task.MASS_SCALE[0], maxval=task.MASS_SCALE[1])
+        s = jax.random.uniform(k_link, (N, len(ids)), minval=c.mass_scale[0], maxval=c.mass_scale[1])
         mass, inertia = mass.at[:, ids].multiply(s), inertia.at[:, ids].multiply(s[..., None])
         add = jax.random.uniform(k_add, (N,), minval=task.TORSO_ADDED_MASS[0], maxval=task.TORSO_ADDED_MASS[1])
         ratio = (m.body_mass[torso] + add) / m.body_mass[torso]
         mass, inertia = mass.at[:, torso].add(add), inertia.at[:, torso].multiply(ratio[:, None])
         ipos = ipos.at[:, torso].add(jax.random.uniform(k_com, (N, 3), minval=-task.TORSO_COM, maxval=task.TORSO_COM))
-        lo, hi = task.FRICTION
+        lo, hi = c.friction_range
         mu = lo + (hi - lo) * (jax.random.randint(k_mu, (N,), 0, task.FRICTION_BUCKETS) + 0.5) / task.FRICTION_BUCKETS
         friction = tile(m.geom_friction)
         keep = np.isin(np.arange(m.ngeom), self.sole_geoms) & (not c.sole_friction)  # Holosoma's MuJoCo backends: soles stay at 0.8
@@ -415,9 +433,11 @@ class Sim:
             data = jax.vmap(lambda q: self.dx.replace(qpos=q))(jnp.zeros((N, self.m.nq), jnp.float32))  # placeholder, reset below
         zf, zi = jnp.zeros((N,), jnp.float32), jnp.zeros((N,), jnp.int32)
         c0 = self.curriculum_cfg
+        use_prev2 = self.cfg.track_prev2 or (self.cfg.delay_max_substeps > task.DECIMATION)
+        a_prev2 = jnp.zeros((N, J), jnp.float32) if use_prev2 else None
         s = State(data, world, jnp.zeros((N, task.ACTOR_DIM)), jnp.zeros((N, task.CRITIC_DIM)), jnp.zeros((N, J)), jnp.ones((N, J)),
                   jnp.ones((N, J)), zi, jnp.zeros((N, 3)), zf, jnp.zeros((N, 2)), jnp.zeros((N, 2)), zi, jnp.full((N,), task.MAX_EPISODE, jnp.int32), zi, zi,
-                  jnp.asarray(c0.initial, jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((N, len(task.TERMS))), key)  # fmt: skip
+                  jnp.asarray(c0.initial, jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((N, len(task.TERMS))), key, a_prev2)  # fmt: skip
         s = self._reset(s, jnp.ones((N,), bool), k_reset, jnp.ones((N,), bool))
         # the penalty curriculum updates once here, as in Holosoma's reset_all, and once more in the step
         scale, avg_len = task.curriculum_step(self.curriculum_cfg, s.scale, s.avg_len, jnp.zeros((N,)), jnp.zeros((N,), bool), N)
@@ -427,28 +447,40 @@ class Sim:
         return s
 
     # ------------------------------------------------------------------ one policy step
-    def physics(self, world: World, data, target, kp, kd):
+    def physics(self, world: World, data, target, kp, kd, a_seq=None, delay_sub=None):
         """Advance every world by one policy step: DECIMATION physics substeps, with the PD torques recomputed from the current
         joint state before each one (spec 1.5)."""
         mx = world.model.tree_replace({k: getattr(world, k) for k in WORLD_FIELDS})
+        slim = bool(self.cfg.speed_limit)
+        dmax = self.cfg.delay_max_substeps
+        if dmax <= 0:
+            def one(m_, d, tg, kp_, kd_):
+                def substep(_, dd):
+                    return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim)))
 
-        def one(m_, d, tg, kp_, kd_):
-            def substep(_, dd):
-                return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_)))
+                return jax.lax.fori_loop(0, task.DECIMATION, substep, d)
+
+            return jax.vmap(one, in_axes=(self.axes, 0, 0, 0, 0))(mx, data, target, kp, kd)
+
+        a_c, a_1, a_2 = a_seq
+        def one_sub(m_, d, ac, a1, a2, ds, kp_, kd_):
+            def substep(sub, dd):
+                tg = jnp.clip(jnp.where(ds <= sub, ac, jnp.where(ds <= sub + task.DECIMATION, a1, a2)), -task.ACTION_CLIP, task.ACTION_CLIP)
+                return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim)))
 
             return jax.lax.fori_loop(0, task.DECIMATION, substep, d)
 
-        return jax.vmap(one, in_axes=(self.axes, 0, 0, 0, 0))(mx, data, target, kp, kd)
+        return jax.vmap(one_sub, in_axes=(self.axes, 0, 0, 0, 0, 0, 0, 0))(mx, data, a_c, a_1, a_2, delay_sub, kp, kd)
 
-    def physics_term(self, world: World, data, target, kp, kd):
+    def physics_term(self, world: World, data, target, kp, kd, a_seq=None, delay_sub=None):
         """`physics`, then what the step reads from the contacts: the contact termination of each world and the share of
         the contact pool in use. With the thin call all of it is ONE Warp call (the per-world model fields of `world` are
         read at its first call only: one Sim, one World)."""
         if self.cfg.physics == "nabla":  # NablaEngine (ALGO on the terrain): the contact termination from its own contact table
-            data, forces, nacon = self.physics_nabla(world, data, target, kp, kd)
+            data, forces, nacon = self.physics_nabla(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
             return data, (jnp.linalg.norm(forces, axis=-1) > task.CONTACT_FORCE).any(-1), nacon
-        if self.thin is None:
-            data = self.physics(world, data, target, kp, kd)
+        if self.thin is None or self.cfg.delay_max_substeps > 0 or self.cfg.speed_limit:
+            data = self.physics(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
             return data, self.contact_termination(data), data._impl.nacon[0] / data._impl.contact__dist.shape[0]
         q, v, w, force, nacon = self.thin.call(data.qpos, data.qvel, data.qacc_warmstart, target, kp, kd, world.body_mass, world.body_inertia,
                                                world.body_ipos, world.geom_friction)  # fmt: skip
@@ -488,9 +520,10 @@ class Sim:
         quat = jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0]), (N, 4))
         qpos = jnp.concatenate((xy, origin[:, 2:3] + task.SPAWN_HEIGHT, quat, q), -1)
         qvel = jnp.concatenate((jax.random.uniform(k[2], (N, 6), minval=-task.SPAWN_VEL, maxval=task.SPAWN_VEL), jnp.zeros((N, J))), -1)
-        kp = jax.random.uniform(k[3], (N, J), minval=task.GAIN_SCALE[0], maxval=task.GAIN_SCALE[1])
-        kd = jax.random.uniform(k[4], (N, J), minval=task.GAIN_SCALE[0], maxval=task.GAIN_SCALE[1])
-        delay = jax.random.randint(k[5], (N,), 0, task.MAX_DELAY + 1)
+        kp = jax.random.uniform(k[3], (N, J), minval=self.cfg.gain_scale[0], maxval=self.cfg.gain_scale[1])
+        kd = jax.random.uniform(k[4], (N, J), minval=self.cfg.gain_scale[0], maxval=self.cfg.gain_scale[1])
+        max_d = self.cfg.delay_max_substeps if self.cfg.delay_max_substeps > 0 else task.MAX_DELAY
+        delay = jax.random.randint(k[5], (N,), 0, max_d + 1)
         cmd, freq = task.sample_commands(k[6], N)
         return qpos, qvel, kp, kd, delay, cmd, freq, task.sample_phase_offsets(k[7], N), self._push_interval(k[8])
 
@@ -511,7 +544,8 @@ class Sim:
             t_end = jnp.where(done, jnp.where(fell, drawn, task.MAX_EPISODE), s.t_end)
         # the solver's warm start (the previous acceleration) belongs to the old state, so it is cleared too
         d = d.replace(qpos=jnp.where(on, qpos, d.qpos), qvel=jnp.where(on, qvel, d.qvel), qacc_warmstart=jnp.where(on, 0.0, d.qacc_warmstart))
-        return s._replace(data=d, a_last=jnp.where(on, 0.0, s.a_last), kp=jnp.where(on, kp, s.kp), kd=jnp.where(on, kd, s.kd),
+        a_prev2 = None if s.a_prev2 is None else jnp.where(on, 0.0, s.a_prev2)
+        return s._replace(data=d, a_last=jnp.where(on, 0.0, s.a_last), a_prev2=a_prev2, kp=jnp.where(on, kp, s.kp), kd=jnp.where(on, kd, s.kd),
                           delay=jnp.where(on2, delay, s.delay), cmd=jnp.where(on, cmd, s.cmd), freq=jnp.where(on2, freq, s.freq),
                           offset=jnp.where(on, offset, s.offset), t=jnp.where(on2, 0, s.t), t_end=t_end, push_t=jnp.where(on2, 0, s.push_t),
                           push_at=jnp.where(on2, push_at, s.push_at), ep_sums=jnp.where(on, 0.0, s.ep_sums))  # fmt: skip
@@ -522,8 +556,13 @@ class Sim:
         N = self.N
         key, k_reset, k_cmd, k_push, k_push_at, k_obs = jax.random.split(s.key, 6)
         a = action.astype(jnp.float32)
-        target = jnp.clip(jnp.where(s.delay[:, None] == 0, a, s.a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
-        data, term_contact, nacon_share = self.physics_term(s.world, s.data, target, s.kp, s.kd)
+        if self.cfg.delay_max_substeps > 0:
+            a_p2 = s.a_last if s.a_prev2 is None else s.a_prev2
+            target = jnp.clip(task.delay_blend(s.delay, a, s.a_last, a_p2), -task.ACTION_CLIP, task.ACTION_CLIP)
+            data, term_contact, nacon_share = self.physics_term(s.world, s.data, target, s.kp, s.kd, a_seq=(a, s.a_last, a_p2), delay_sub=s.delay)
+        else:
+            target = jnp.clip(jnp.where(s.delay[:, None] == 0, a, s.a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+            data, term_contact, nacon_share = self.physics_term(s.world, s.data, target, s.kp, s.kd)
         s1_qpos, s1_qvel = data.qpos, data.qvel
         t = s.t + 1
         v = self.view(s1_qpos, s1_qvel, s.world.heights)
@@ -545,7 +584,7 @@ class Sim:
                  "len_sum": (fin * t).sum(), "rew_sums": (fin[:, None] * ep_sums).sum(0) / (task.MAX_EPISODE * task.DT),
                  "term_geom": (((clearance.min(-1) < 0) == terminated) | diverged).mean(), "diverged": diverged.sum().astype(jnp.float32),
                  "nacon": nacon_share}  # fmt: skip
-        s1 = s._replace(data=data, a_last=a, t=t, ep_sums=ep_sums)
+        s1 = s._replace(data=data, a_last=a, a_prev2=(None if s.a_prev2 is None else s.a_last), t=t, ep_sums=ep_sums)
 
         # resets and the curriculum
         scale, avg_len = task.curriculum_step(self.curriculum_cfg, s.scale, s.avg_len, t.astype(jnp.float32), done, N)

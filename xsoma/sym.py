@@ -57,17 +57,94 @@ def _joints():
     return np.asarray([names.index(_partner(n)) for n in names]), np.asarray(sign, np.float32)
 
 
+def infer_mirror_from_model(mj_model, joint_ids, joint_names):
+    """Exact sagittal mirror (perm, sign) of hinge joints from MuJoCo world-frame anchors and axes at q=0."""
+    import mujoco
+
+    d = mujoco.MjData(mj_model)
+    d.qpos[:] = 0.0
+    for j in range(mj_model.njnt):
+        if mj_model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+            d.qpos[mj_model.jnt_qposadr[j] + 3] = 1.0
+    mujoco.mj_forward(mj_model, d)
+    names = list(joint_names)
+    M = np.asarray([1.0, -1.0, 1.0], dtype=np.float64)
+    anchors = np.asarray([d.xanchor[jid] for jid in joint_ids], dtype=np.float64)
+    axes = np.asarray([d.xaxis[jid] for jid in joint_ids], dtype=np.float64)
+    J = len(names)
+    perm, sign = np.empty(J, dtype=np.int64), np.empty(J, dtype=np.float32)
+    for i in range(J):
+        ref_p = anchors[i] * M
+        ref_a = -(axes[i] * M)  # reflected axial vector: det(M) M a
+        p_dist = np.linalg.norm(anchors - ref_p[None], axis=-1)
+        a_dot = axes @ ref_a
+        cands = [k for k in range(J) if p_dist[k] < 1e-2 and abs(a_dot[k]) > 0.99]
+        if len(cands) > 1:
+            partner = _partner(names[i])
+            named = [k for k in cands if names[k] == partner]
+            cands = named if named else [min(cands, key=lambda k: p_dist[k])]
+        assert len(cands) == 1, f"could not uniquely infer mirror partner for joint {names[i]!r}"
+        k = cands[0]
+        perm[i] = k
+        sign[i] = float(np.sign(a_dot[k]))
+    assert np.array_equal(perm[perm], np.arange(J)) and np.array_equal(sign[perm], sign), "inferred mirror map is not an involution"
+    return perm, sign
+
+
+def _sole_mirror(sim):
+    """Exact mirror permutation of sole collider points from neutral-pose world coordinates (sign +1)."""
+    p0 = jnp.zeros((1, 3), jnp.float32)
+    R0 = jnp.eye(3, dtype=jnp.float32)[None]
+    q0 = jnp.asarray(task.DEFAULT_Q, jnp.float32)[None]
+    P, Rs = sim.kin.forward(p0, R0, q0)
+    pts = np.asarray(P[0, sim.sole_frame] + np.einsum("nij,nj->ni", np.asarray(Rs[0, sim.sole_frame]), sim.sole_local), np.float64)
+    M = np.asarray([1.0, -1.0, 1.0], np.float64)
+    n = len(pts)
+    perm = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        ref = pts[i] * M
+        dists = np.linalg.norm(pts - ref[None], axis=-1)
+        k = int(np.argmin(dists))
+        assert dists[k] < 1e-2, f"sole point {i} has no mirror partner (min dist {dists[k]:.4f})"
+        perm[i] = k
+    assert np.array_equal(perm[perm], np.arange(n)), "sole mirror map is not an involution"
+    return perm, np.ones(n, np.float32)
+
+
 def build(xs):
-    """The signed permutations of the observation and the action, and the per-layer maps of the policy."""
-    PJ = _joints()
+    """The signed permutations of the observation, action, and world model, and the per-layer maps."""
+    sim = getattr(xs, "sim", None)
+    m = getattr(sim, "m", None)
+    PJ = infer_mirror_from_model(m, list(range(1, m.njnt)), task.DOF) if m is not None else _joints()
+    PJ_pos = (PJ[0], np.ones(len(PJ[0]), np.float32))  # positive per-joint scalars (kp, kd) swap without sign flip
     V, W = _id(3, M3), _id(3, -M3)  # a vector and a pseudovector (angular velocity) in a mirrored frame
+    TILT = _id(6, [1.0, -1.0, -1.0, 1.0, 1.0, -1.0])  # mat_to_6d(M T M)
     LR = (np.asarray([1, 0]), np.ones(2, np.float32))  # a (left, right) pair
     term = {"actions": PJ, "base_ang_vel": W, "command_ang_vel": _id(1, [-1.0]), "command_lin_vel": _id(2, [1.0, -1.0]),
             "cos_phase": LR, "dof_pos": PJ, "dof_vel": PJ, "projected_gravity": V, "sin_phase": LR}  # fmt: skip
     obs = cat(*[term[name] for name, _ in task.ACTOR_LAYOUT])
-    for p, s in (obs, PJ):
+    mass_names = list(task.MASS_BODIES)
+    MASS = (np.asarray([mass_names.index(_partner(n)) for n in mass_names]), np.ones(len(mass_names), np.float32))
+    XI = cat(PJ_pos, PJ_pos, MASS, _id(1), V, _id(1))  # kp, kd, mass_scales, torso_add, torso_com, friction
+    SOLES = _sole_mirror(sim) if sim is not None else _id(xs.n_soles)
+    wm_in = cat(_id(1), TILT, V, W, PJ, PJ, SOLES, PJ, XI)
+    wm_out = cat(V, W, V, W, PJ, PJ)
+    for p, s in (obs, PJ, wm_in, wm_out):
         assert np.array_equal(p[p], np.arange(len(p))) and np.array_equal(s[p], s), "a mirror map is not an involution"
-    return {"obs": obs, "act": PJ, "pi": [obs, *(swap(int(x)) for x in xs.cfg.pi_hidden.split(",")), PJ]}
+    return {
+        "obs": obs, "act": PJ, "wm_in": wm_in, "wm_out": wm_out, "soles": SOLES, "xi": XI,
+        "pi": [obs, *(swap(int(x)) for x in xs.cfg.pi_hidden.split(",")), PJ],
+        "wm": [wm_in, *(swap(int(x)) for x in xs.cfg.wm_hidden.split(",")), wm_out],
+    }
+
+
+def rn(st, m):
+    """Match moments of the original stream and its reflection, counting each real sample once."""
+    p, s = jnp.asarray(m[0]), jnp.asarray(m[1])
+    mu, mirrored = st["mean"], st["mean"][p] * s
+    mean = 0.5 * (mu + mirrored)
+    var = 0.5 * (st["var"] + st["var"][p]) + 0.25 * jnp.square(mu - mirrored)
+    return {**st, "mean": mean, "var": var}
 
 
 def app(x, m):
@@ -173,9 +250,22 @@ def check(xs, maps):
     for name, p, tol in (("policy untied (must be large)", pi0, None), ("policy tied", pi1, 1e-3)):
         add(name, _mlp32(p, app(o, maps["obs"]), jax.nn.elu, 1e-6), jm(_mlp32(p, o, jax.nn.elu, 1e-6)), tol)
     add("policy tied, bf16 products", nets.pi_apply(pi1, app(o, maps["obs"])), jm(nets.pi_apply(pi1, o)), None)
+    # 5. world model equivariance (sole clearances, wm_inputs, wm_targets, tied WM)
+    # Note: upstream Holosoma G1 XML has a 2.0 mm capsule-radius typo (left_foot2/6=0.010 vs right_foot2/6=0.008), so sole
+    # clearances and wm_inputs agree to 2.0e-3 m while the tied world model itself is exact (<1e-4).
+    if getattr(c, "wm_sym", 0):
+        add("sole clearances", vm.soles, app(v.soles, maps["soles"]), 5e-3)
+        xi = f32(rng.normal(size=(N, xs.xi_dim)))
+        tgt = f32(task.DEFAULT_Q + 0.2 * rng.normal(size=(N, J)))
+        add("wm_inputs", nets.wm_inputs(Sm, vm.height, vm.soles, jm(tgt), app(xi, maps["xi"])), app(nets.wm_inputs(S, v.height, v.soles, tgt, xi), maps["wm_in"]), 5e-3)
+        wm0, _ = nets.wm_init(jax.random.PRNGKey(2), xs.wm_in, 12 + 2 * J, tuple(int(x) for x in c.wm_hidden.split(",")), norm=c.wm_norm)
+        wm0["net"][-1]["w"] = f32(rng.normal(size=wm0["net"][-1]["w"].shape) * 0.05)
+        wm1 = tie_init(wm0["net"], maps["wm"])
+        x_wm = f32(rng.normal(size=(N, xs.wm_in)))
+        add("wm tied", _mlp32(wm1, app(x_wm, maps["wm_in"]), jax.nn.silu, 1e-5), app(_mlp32(wm1, x_wm, jax.nn.silu, 1e-5), maps["wm_out"]), 1e-3)
     bad = [name for name, e, scale, tol in res if tol is not None and not e <= tol * max(1.0, scale)]
     for name, e, scale, _ in res:
         print(f"SYMCHECK {name}: max abs error {e:.3e} (rms of the reference {scale:.3e})", flush=True)
-    print(f"SYMCHECK pi_sym {c.pi_sym}, joints {J} (self-mirrored {int((maps['act'][0] == np.arange(J)).sum())}): "
+    print(f"SYMCHECK pi_sym {c.pi_sym} wm_sym {getattr(c, 'wm_sym', 0)}, joints {J} (self-mirrored {int((maps['act'][0] == np.arange(J)).sum())}): "
           + ("SYMCHECK_OK" if not bad else "SYMCHECK_FAIL " + ", ".join(bad)), flush=True)  # fmt: skip
     assert not bad, f"mirror maps failed: {bad}"

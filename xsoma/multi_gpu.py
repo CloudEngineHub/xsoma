@@ -52,6 +52,11 @@ STOP = object()  # tells the actor's thread to end
 
 
 # ---------------------------------------------------------------- packing
+def _start_keys(start):
+    """Include the second previous action only when the simulator tracks it."""
+    return START_KEYS + (("a_prev2",) if "a_prev2" in start else ())
+
+
 def pack(tree):
     """All leaves of a pytree as one float32 vector: one copy between GPUs instead of one per leaf, and always a fresh buffer,
     never one that a donated training state owns."""
@@ -98,7 +103,7 @@ def actor_message(xs: XSoma, L: int, rounds: int, K: int = 1):
     def message(carry):
         key, k_s = jax.random.split(carry["key"])
         st = jax.vmap(xs.sample_starts, in_axes=(None, 0))(carry["buf"], jax.random.split(k_s, rounds * L * G))
-        leaves = jax.tree.leaves({k: st[k] for k in START_KEYS})  # in the order make_unpack reads them
+        leaves = jax.tree.leaves({k: st[k] for k in _start_keys(st)})  # in the order make_unpack reads them
         rows = jnp.concatenate([x.reshape(x.shape[:2] + (-1,)).astype(jnp.float32) for x in leaves], -1).reshape(rounds, L, G * c.pi_batch, -1)
         it = carry["it"]
         active = it >= c.wm_only_iters
@@ -130,7 +135,7 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
         ok = finite & (f0 | (c.pi_gn_gate <= 0) | (gn < c.pi_gn_gate * sub["gn_ema"]))
         gn_ema = jnp.where(ok, jnp.where(f0, gn, 0.98 * sub["gn_ema"] + 0.02 * gn), 1.01 * sub["gn_ema"])
         grads = jax.tree.map(lambda x: jnp.where(ok, x, 0.0), grads)
-        pi, opt_pi = optim.step(sub["pi"], grads, sub["opt_pi"], xs.pi_mask, xs.pi_lr_step(sub["opt_pi"]["t"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok)
+        pi, opt_pi = optim.step(sub["pi"], grads, sub["opt_pi"], xs.pi_mask, xs.pi_lr_step(sub["opt_pi"]["t"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym))
         avg = optim.ema(sub["avg"], pi, xs.ema_decay(opt_pi["t"]), first)
         out = {"pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": sub["nonfinite"] + (~finite).astype(jnp.int32)}
         return out, {"gn": gn, "gn_gated": (finite & ~ok).astype(jnp.float32)}
@@ -147,7 +152,7 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
 
         def leaf(p, st, m):
             if m:  # optim.step's Muon leaf with g = buf: buf stays, the update is newton_schulz(buf)
-                return lr * 0.2 * max(p.shape[0], p.shape[1]) ** 0.5 * optim.newton_schulz(st["buf"]).astype(jnp.float32)
+                return lr * 0.2 * max(p.shape[0], p.shape[1]) ** 0.5 * optim.newton_schulz(st["buf"], steps=c.ns_steps, polar=c.ns_polar).astype(jnp.float32)
             return (lr / bc1) * st["m"] / (jnp.sqrt(st["v"]) / jnp.sqrt(bc2) + 1e-8)
 
         return tdef.unflatten([leaf(p, st, m) for p, st, m in zip(flat_p, flat_s, flat_m)])
@@ -449,7 +454,7 @@ def run_awl(cfg, t_launch, lib_start_s=0.0):
     view = {**cW, "env": _EnvView(_WorldView(heightsW), jax.device_put(scale0, devW))}  # what the message program reads
     _, starts_aval, rep_aval, _ = jax.eval_shape(message, view)
     st_aval = jax.eval_shape(xs.sample_starts, cW["buf"], cW["key"])
-    unpack_starts = make_unpack({k: jax.ShapeDtypeStruct(st_aval[k].shape[1:], st_aval[k].dtype) for k in START_KEYS})
+    unpack_starts = make_unpack({k: jax.ShapeDtypeStruct(st_aval[k].shape[1:], st_aval[k].dtype) for k in _start_keys(st_aval)})
     unpack_rep = make_unpack(jax.eval_shape(lambda cr: {"wm": cr["wm"], "wm_b": cr["wm_b"], "scale": cr["env"].scale, "active": cr["wm_ok"],
                                                        "first": cr["wm_ok"]}, view))  # fmt: skip
     unpack_pi = make_unpack(jax.eval_shape(lambda p: p, c0["pi"]))
@@ -722,12 +727,21 @@ def run_awl(cfg, t_launch, lib_start_s=0.0):
             i += 1
 
     def copier():
-        """`--learn_every 0`: waits for a message of the world-model card, copies it to the learner cards and puts it into the
-        slot of the newest message. It replaces one the learners have not taken yet (they work on an older one)."""
+        """`--learn_every 0`: waits for a message of the world-model card, coalesces queued messages before copying to the
+        learner cards, and puts the newest one into the slot. The first message (carrying `first=True`) is never dropped."""
         while True:
             item = get(q_copy)
             if item is STOP:
                 return
+            if item[0] != cfg.wm_only_iters:
+                while True:
+                    try:
+                        nxt = q_copy.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is STOP:
+                        return
+                    item = nxt
             i, st, rp = item
             while parallel and not first_ready.wait(0.05):  # the first message waits for the learners' first calls
                 if stop.is_set():
@@ -941,7 +955,7 @@ def run(cfg, t_launch, lib_start_s=0.0):
     message = actor_message(xs, L, rounds)
     _, starts_aval, rep_aval, _ = jax.eval_shape(message, cA)
     st_aval = jax.eval_shape(xs.sample_starts, cA["buf"], cA["key"])
-    unpack_starts = make_unpack({k: jax.ShapeDtypeStruct(st_aval[k].shape[1:], st_aval[k].dtype) for k in START_KEYS})
+    unpack_starts = make_unpack({k: jax.ShapeDtypeStruct(st_aval[k].shape[1:], st_aval[k].dtype) for k in _start_keys(st_aval)})
     unpack_rep = make_unpack(jax.eval_shape(lambda cr: {"wm": cr["wm"], "wm_b": cr["wm_b"], "scale": cr["env"].scale, "active": cr["wm_ok"],
                                                        "first": cr["wm_ok"]}, cA))  # fmt: skip
     unpack_pi = make_unpack(jax.eval_shape(lambda p: p, cA["pi"]))

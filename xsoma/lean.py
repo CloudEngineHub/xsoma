@@ -85,6 +85,7 @@ class Lean:
     def __init__(self, xs):
         sim, kin = xs.sim, xs.sim.kin
         self.term_tau, self.rcfg = xs.cfg.term_tau, dataclasses.asdict(sim.reward_cfg)
+        self.close_feet_st = float(getattr(xs.cfg, "close_feet_st", 0.0))
         self.plane = sim.terrain is None
         if not self.plane:
             self.x0, self.hs = float(sim.x0), float(sim.hs)
@@ -278,14 +279,25 @@ class Lean:
         cmd, sw = _cols(cx, CC, 3), _cols(cx, CSW, 2)
         yaw = jnp.arctan2(R1[1][0], R1[0][0])
         dx, dy = O[:, 0, KP] - O[:, 0, KP + 1], O[:, 1, KP] - O[:, 1, KP + 1]
-        lateral = jnp.abs(jnp.cos(yaw) * dy - jnp.sin(yaw) * dx)
+        hc, hs = jnp.cos(yaw), jnp.sin(yaw)
+        if self.close_feet_st != 0.0:
+            c_y, s_y = _yaw_cs(R1)
+            valid = R1[0][0] ** 2 + R1[1][0] ** 2 + 1e-9 >= 0.01
+            hc = sg(hc) + jnp.where(valid, c_y - sg(c_y), 0.0)
+            hs = sg(hs) + jnp.where(valid, s_y - sg(s_y), 0.0)
+        signed_lat = hc * dy - hs * dx
+        lateral = jnp.abs(signed_lat)
+        close_term = (lateral < 0.15).astype(F32)
+        if self.close_feet_st != 0.0:
+            soft_c = jax.nn.sigmoid((0.15 - signed_lat) / 0.02)
+            close_term = close_term + self.close_feet_st * (soft_c - sg(soft_c))
         terms = {
             "tracking_lin_vel": jnp.exp(-(jnp.square(cmd[0] - vb[0]) + jnp.square(cmd[1] - vb[1])) / 0.25),
             "tracking_ang_vel": jnp.exp(-jnp.square(cmd[2] - wb[2]) / 0.25),
             "ang_vel_xy": jnp.square(wb[0]) + jnp.square(wb[1]),
             "orientation": jnp.square(R1[2][0]) + jnp.square(R1[2][1]),
             "feet_phase": jnp.exp(-(jnp.square(foot_h[0] - sw[0]) + jnp.square(foot_h[1] - sw[1])) / 0.008),
-            "close_feet_xy": (lateral < 0.15).astype(F32),
+            "close_feet_xy": close_term,
             "feet_ori": jnp.sqrt(jnp.square(O[:, 2, KP + 2]) + jnp.square(O[:, 2, KP + 4])) + jnp.sqrt(jnp.square(O[:, 2, KP + 3]) + jnp.square(O[:, 2, KP + 5])),
         }
         wt = self.rcfg
@@ -321,6 +333,15 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
         return jax.random.uniform(k1, (B, J), minval=-0.01, maxval=0.01), jax.random.uniform(k2, (B, J), minval=-0.1, maxval=0.1), cmd2, freq2
 
     n_q, n_qd, cmd2s, freq2s = jax.vmap(draws)(keys)
+    if c.sim2real:
+        # Episode-constant IMU tilt bias (+-3.5 deg) & gyro bias (+-0.05 rad/s) + per-step gyro (+-0.2) & gravity (+-0.05) noise
+        k_b1, k_b2, k_s1, k_s2 = jax.random.split(jax.random.fold_in(keys[0], 91), 4)
+        b_g = jnp.concatenate((jax.random.uniform(k_b1, (B, 2), minval=-0.06, maxval=0.06), jnp.zeros((B, 1), F32)), -1)
+        b_w = jax.random.uniform(k_b2, (B, 3), minval=-0.05, maxval=0.05)
+        n_w = jax.random.uniform(k_s1, (H, B, 3), minval=-0.20, maxval=0.20) + b_w[None]
+        n_g = jax.random.uniform(k_s2, (H, B, 3), minval=-0.05, maxval=0.05) + b_g[None]
+    else:
+        n_w = n_g = None
     kstar = (task.RESAMPLE - 1 - t0) % task.RESAMPLE
     kc, env = jnp.minimum(kstar, H - 1), jnp.arange(B)
     after = jnp.arange(H)[:, None] > kstar[None, :]
@@ -330,38 +351,69 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
     phases = jnp.concatenate((start["phase"][None], ph), 0)
     ctx = jnp.concatenate((cmds, jnp.cos(phases), jnp.sin(phases), task.swing_height(phases), n_q, n_qd), -1)  # (H, B, 9 + 2 J)
     in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
+    in_inv = 1.0 / in_std
+    nxi = xi.shape[-1]
+    im_body, ii_body = in_mean[:-nxi], in_inv[:-nxi]
+    xi_norm = (xi - in_mean[-nxi:]) * in_inv[-nxi:]
     aux = (ln.table(heights), scale, nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"])
     ns = ln.ns
     lk = bool(getattr(c, "lnk", 0))  # the normalized layers as one own kernel per direction (lnk.py)
 
     tail = ln.tail
+    tail_fused_td = False
     if c.kin in (4, 5) and not getattr(xs, "tail_stub", False):  # the tail as one own CUDA kernel per direction (tailk.py, tailgen.py)
         from . import tailk
 
         tail, aux = tailk.make(xs), (aux[0], tailk.pack_consts(*aux))
+        tail_fused_td = True
+
+    use_prev2 = (c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0)
+    a_prev2_0 = start["a_prev2"] if (use_prev2 and "a_prev2" in start) else start["a_last"]
+    pi_bf = [{**l, "w": sg(l["w"]).astype(fast.BF16)} for l in pi]
+    wm_bf = [{**l, "w": sg(l["w"]).astype(fast.BF16)} for l in wm["net"]]
 
     def step(carry, x):
-        S, Fe, a_last = carry
-        cx, tp = x
-        obs = jnp.concatenate((a_last, 0.25 * Fe[:, FW : FW + 3], cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
+        if use_prev2:
+            S, Fe, a_last, a_prev2 = carry
+        else:
+            S, Fe, a_last = carry
+            a_prev2 = a_last
+        if c.sim2real:
+            cx, tp, nw, ng = x
+            w_obs = Fe[:, FW : FW + 3] + nw
+            g_obs = Fe[:, FS + ns :] + ng
+        else:
+            cx, tp = x
+            w_obs = Fe[:, FW : FW + 3]
+            g_obs = Fe[:, FS + ns :]
+        obs = jnp.concatenate((a_last, 0.25 * w_obs, cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
                                (S[:, SQ:SQD] - task.DEFAULT_Q) + cx[:, CNQ : CNQ + J], 0.05 * (S[:, SQD:] + cx[:, CNQD:]),
-                               Fe[:, FS + ns :], cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
-        a, ins = fast.mlp_apply(pi, jnp.clip(obs, -task.OBS_CLIP, task.OBS_CLIP), "elu", 1e-6, out, defer=True, taps=tp, lnk=lk)
-        tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
-        x_in = jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD], xi), -1)
-        y, _ = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, lnk=lk, frozen=lk)
+                               g_obs, cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
+        a, ins = fast.mlp_apply(pi_bf, jnp.clip(obs, -task.OBS_CLIP, task.OBS_CLIP), "elu", 1e-6, out, defer=True, taps=tp, lnk=lk)
+        if c.delay_max_substeps > 0:
+            tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
+        else:
+            tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+        x_body = (jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD]), -1) - im_body) * ii_body
+        x_in = jnp.concatenate((x_body, xi_norm), -1)
+        y, _ = fast.mlp_apply(wm_bf, x_in, "silu", 1e-5, out, lnk=lk, frozen=lk)
         S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
-        if c.track_dense:
+        if c.track_dense and not tail_fused_td:
             r = r + task.dense_tracking(F1[:, FV : FV + 3], F1[:, FW : FW + 3], cx[:, CC : CC + 3], c.track_dense,
                                         ln.rcfg["tracking_lin_vel"], ln.rcfg["tracking_ang_vel"], scale, xs.sim.curriculum_cfg)  # fmt: skip
-        return (S1, F1, a), (r, d, ins)
+        if c.w_action_jerk != 0.0:
+            r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
+        next_c = (S1, F1, a, a_last) if use_prev2 else (S1, F1, a)
+        return next_c, (r, d, ins)
 
-    init = (pack_state(S0), ln.features(S0, heights)[0], start["a_last"])
-    _, (r, d, ins) = jax.lax.scan(step, init, (ctx, taps), unroll=c.imag_unroll)
+    f0 = ln.features(S0, heights)[0]
+    init = (pack_state(S0), f0, start["a_last"], a_prev2_0) if use_prev2 else (pack_state(S0), f0, start["a_last"])
+    scan_in = (ctx, taps, n_w, n_g) if c.sim2real else (ctx, taps)
+    _, (r, d, ins) = jax.lax.scan(step, init, scan_in, unroll=c.imag_unroll)
     alive = jnp.cumprod(1 - d, 0)
     alive_before = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
-    disc = c.gamma ** jnp.arange(H, dtype=jnp.float32)[:, None]
-    G = (disc * alive_before * r).sum(0)
+    disc = xs.imag_gam(scale) ** jnp.arange(H, dtype=jnp.float32)[:, None]
+    G = task.imag_return(r, d, alive_before, disc, c.pi_term_credit)
     return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins)
 
 
@@ -371,35 +423,47 @@ def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, unroll=True, taps=None):
     ln, c, bf = get(xs), xs.cfg, xs.cfg.mm_bf16 == "all"
     tab, ns = ln.table(heights), ln.ns
     in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
+    in_inv = 1.0 / in_std
     out_std, out_mean = nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"]
+    import os
     kern = c.kin == 5  # the kernel tail (integration and view in one kernel per direction, its reward part unused) and the
     #                    fast layer forms (fast.mlp_apply, with the LayerNorm kernels under --lnk 1)
+    use_wm_tail = kern and (os.environ.get("XS_TAIL_WM", "1") != "0")
     if kern:
         from . import tailk
 
-        tail, aux = tailk.make(xs), (tab, tailk.pack_consts(tab, 1.0, out_std, out_mean))
-        za, zc = jnp.zeros((targets.shape[0], J), F32), jnp.zeros((targets.shape[0], tailk._K.NCX), F32)
+        aux = (tab, tailk.pack_consts(tab, 1.0, out_std, out_mean))
+        if use_wm_tail:
+            tail_wm = tailk.make_wm(xs)
+        else:
+            tail = tailk.make(xs)
+            za, zc = jnp.zeros((targets.shape[0], J), F32), jnp.zeros((targets.shape[0], tailk._K.NCX), F32)
         out, lk = (fast.BF16 if bf else F32), bool(getattr(c, "lnk", 0))
+    wm_net = [{**l, "w": sg(l["w"]).astype(fast.BF16)} for l in wm["net"]] if (kern and taps is not None) else wm["net"]
+    q_tgt_all = task.DEFAULT_Q + task.ACTION_SCALE * targets
 
     def step(carry, x):
         Sp, Fe = carry
-        tgt, xi = x[0], x[1]
+        q_tgt, xi = x[0], x[1]
         ins = ()
-        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - Sp[:, SQ:SQD], xi), -1)
+        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:SQD], xi), -1)
         if kern:
             if taps is None:
-                y, _ = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, lnk=lk)
+                y, _ = fast.mlp_apply(wm_net, (x_in - in_mean) * in_inv, "silu", 1e-5, out, lnk=lk)
             else:  # --wm_defer 1 (TRACK-XSOMA generation 11): constant weights and biases, taps on the pre-activations
-                y, ins = fast.mlp_apply(wm["net"], (x_in - in_mean) / in_std, "silu", 1e-5, out, defer=True, taps=x[2], lnk=lk)
-            S1, F1, _, _ = tail(Sp, y, za, za, zc, aux)
+                y, ins = fast.mlp_apply(wm_net, (x_in - in_mean) * in_inv, "silu", 1e-5, out, defer=True, taps=x[2], lnk=lk)
+            if use_wm_tail:
+                S1, F1 = tail_wm(Sp, y, aux)
+            else:
+                S1, F1, _, _ = tail(Sp, y, za, za, zc, aux)
         else:
-            y = nets.mlp_apply(wm["net"], (x_in - in_mean) / in_std, jax.nn.silu, out_bf16=bf)
+            y = nets.mlp_apply(wm_net, (x_in - in_mean) * in_inv, jax.nn.silu, out_bf16=bf)
             S1, F1 = ln.integ_view(Sp, y, tab, out_std, out_mean)
         return (S1, F1), (S1, ins)
 
     if taps is not None and not kern:
         raise ValueError("--wm_defer 1 needs --kin 5")
-    seq = (jnp.swapaxes(targets, 0, 1), jnp.swapaxes(xis, 0, 1)) + (() if taps is None else (taps,))
+    seq = (jnp.swapaxes(q_tgt_all, 0, 1), jnp.swapaxes(xis, 0, 1)) + (() if taps is None else (taps,))
     _, (Ss, ins) = jax.lax.scan(step, (pack_state(S), ln.features(S, heights)[0]), seq, unroll=unroll)
     Ss = jnp.swapaxes(Ss, 0, 1)
     parts = (Ss[..., SP:SR], Ss[..., SR:SV].reshape(Ss.shape[:-1] + (3, 3)), Ss[..., SV:SW], Ss[..., SW:SQ], Ss[..., SQ:SQD], Ss[..., SQD:])

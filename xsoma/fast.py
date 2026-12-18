@@ -19,6 +19,7 @@ rounding order, bf16 = the same math with bf16 roundings in other places):
 
 from __future__ import annotations
 
+import os
 from functools import partial
 
 import jax
@@ -61,6 +62,25 @@ def deferred_grads(xs, dys):
 
 def _act(z, kind):
     return jax.nn.silu(z) if kind == "silu" else jax.nn.elu(z)
+
+
+@jax.custom_vjp
+def elu_bf16(h):
+    """bf16(elu(h)) whose VJP uses elu'(h) = 1 + min(a, 0) from its bf16 output a (zero extra storage, zero exp in bwd)."""
+    return jax.nn.elu(h).astype(BF16)
+
+
+def _elu_bf16_fwd(h):
+    a = jax.nn.elu(h).astype(BF16)
+    return a, a
+
+
+def _elu_bf16_bwd(a, da):
+    af = a.astype(F32)
+    return ((da.astype(F32) * (jnp.minimum(af, 0.0) + 1.0)).astype(BF16).astype(F32),)
+
+
+elu_bf16.defvjp(_elu_bf16_fwd, _elu_bf16_bwd)
 
 
 def _dact(z, kind):
@@ -154,6 +174,8 @@ def mlp_apply(layers, x, kind, ln_eps, out, defer=False, taps=None, lnk=False, f
             h = LN_ACT[kind](h, layer["ln_g"], layer["ln_b"], ln_eps)
         elif norm == "rms":  # TRACK NN
             h = RMS_ACT[kind](h, layer["rms_g"], ln_eps)
+        elif kind == "elu" and os.environ.get("XS_ELU_BF16", "0") == "1":
+            h = elu_bf16(h)
         else:
             h = _act(h, kind)
 
@@ -207,14 +229,24 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
     in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
     out_mean, out_std = wm_b["out_norm"]["mean"], nets.rn_std(wm_b["out_norm"], 1e-4)
 
+    use_prev2 = (c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0)
+    a_prev2_0 = start["a_prev2"] if (use_prev2 and "a_prev2" in start) else start["a_last"]
+
     def step(carry, x):
-        S, v, a_last = carry
+        if use_prev2:
+            S, v, a_last, a_prev2 = carry
+        else:
+            S, v, a_last = carry
+            a_prev2 = a_last
         nq, nqd, cmd, phase, tp = x
         rb = v.robot
         obs = jnp.concatenate((a_last, 0.25 * rb.w, cmd[:, 2:3], cmd[:, :2], jnp.cos(phase), (rb.q - task.DEFAULT_Q) + nq, 0.05 * (rb.qd + nqd),
                                task.projected_gravity(rb.R), jnp.sin(phase)), -1)  # fmt: skip
         a, ins = mlp_apply(pi, jnp.clip(obs, -task.OBS_CLIP, task.OBS_CLIP), "elu", 1e-6, out, defer=True, taps=tp)
-        tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+        if c.delay_max_substeps > 0:
+            tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
+        else:
+            tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
         x_in = (nets.wm_inputs(S, v.height, v.soles, task.DEFAULT_Q + task.ACTION_SCALE * tgt, xi) - in_mean) / in_std
         y, _ = mlp_apply(wm["net"], x_in, "silu", 1e-5, out)
         S1 = nets.wm_integrate(S, y * out_std + out_mean, task.DT)
@@ -223,19 +255,23 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
         if c.track_dense:
             r = r + task.dense_tracking(jnp.einsum("nji,nj->ni", v1.robot.R, v1.robot.v), v1.robot.w, cmd, c.track_dense,
                                         rcfg.tracking_lin_vel, rcfg.tracking_ang_vel, scale, xs.sim.curriculum_cfg)  # fmt: skip
+        if c.w_action_jerk != 0.0:
+            r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
         d = xs.termination(v1.clearance)
-        return (S1, v1, a), (r, d, ins)
+        next_c = (S1, v1, a, a_last) if use_prev2 else (S1, v1, a)
+        return next_c, (r, d, ins)
 
     if c.imag_remat == "dots":  # as train.XSoma.imagine: keep only the GEMM outputs of a step, recompute the rest in the backward pass
         step = jax.checkpoint(step, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
     elif c.imag_remat == "full":
         step = jax.checkpoint(step)
-    init = (S0, view_state(xs.sim, S0, heights), start["a_last"])
+    v0 = view_state(xs.sim, S0, heights)
+    init = (S0, v0, start["a_last"], a_prev2_0) if use_prev2 else (S0, v0, start["a_last"])
     _, (r, d, ins) = jax.lax.scan(step, init, (n_q, n_qd, cmds, phases, taps), unroll=c.imag_unroll)
     alive = jnp.cumprod(1 - d, 0)
     alive_before = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
-    disc = c.gamma ** jnp.arange(H, dtype=jnp.float32)[:, None]
-    G = (disc * alive_before * r).sum(0)
+    disc = xs.imag_gam(scale) ** jnp.arange(H, dtype=jnp.float32)[:, None]
+    G = task.imag_return(r, d, alive_before, disc, c.pi_term_credit)
     return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins)
 
 

@@ -76,20 +76,18 @@ def gather(buf, rows, envs):
 def sample_windows(buf, key, B: int, k: int):
     """B windows of k consecutive transitions, each from one env: (B, k, ...), and their validity mask (B, k). Transition j counts
     while transitions 0..j are finite and no earlier transition in the window ended its env's run of consecutive states (the
-    env was done, or the next transition starts elsewhere, for example after a push). The transition after the window is read
-    too, so the sampled ages leave room for it."""
+    env was done, or the next transition starts elsewhere, for example after a push)."""
     kt, ke = jax.random.split(key)
     N = buf["s_qpos"].shape[1]
-    t0 = _uniform_int(kt, buf["size"] - k, B)
+    t0 = _uniform_int(kt, buf["size"] - k + 1, B)
     env = jax.random.randint(ke, (B,), 0, N)
-    rows = _rows(buf, t0[:, None] + jnp.arange(k + 1))
+    rows = _rows(buf, t0[:, None] + jnp.arange(k))
     w = gather(buf, rows, env[:, None])
     nxt_q, nxt_v = w["s_qpos"][:, 1:], w["s_qvel"][:, 1:]
     jump = (jnp.abs(nxt_q - w["s1_qpos"][:, :-1]).max(-1) > 1e-5) | (jnp.abs(nxt_v - w["s1_qvel"][:, :-1]).max(-1) > 1e-5)
     cut = (w["done"][:, :-1] > 0) | jump
-    w = {key_: v[:, :-1] for key_, v in w.items()}
     ok = jnp.cumprod(w["ok"], -1)
-    w["mask"] = ok * jnp.cumprod(jnp.concatenate((jnp.ones((B, 1)), 1 - cut[:, :-1].astype(jnp.float32)), -1), -1)
+    w["mask"] = ok * jnp.cumprod(jnp.concatenate((jnp.ones((B, 1)), 1 - cut.astype(jnp.float32)), -1), -1)
     return w
 
 

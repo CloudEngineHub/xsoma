@@ -9,41 +9,87 @@ Checkpoints, log.jsonl, config.json and eval.jsonl go to --log_dir.
 """
 
 import os
+import subprocess
 import sys
 
-# Named v2 presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
+
+def _gpu_cc():
+    """Return first visible GPU's (major, minor) compute capability via nvidia-smi (index or UUID safe), or (0, 0)."""
+    try:
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        cmd = ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]
+        if vis:
+            cmd[1:1] = ["-i", vis]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()
+        maj, mn = out[0].strip().split(".")
+        return int(maj), int(mn)
+    except Exception:
+        return (0, 0)
+
+# XLA's device description preload hook (native/xmdev.cpp -> native/bin/libxsdev.so, ported from xmimic).
+# bw = L40S bandwidth (optimal for Hopper H100/H200); halfbw/qtrbw = lower bandwidth for aggressive fusion on Ampere/Ada GPUs.
+XLA_DESCS = {
+    "bw": {36: 9001000, 37: 384},
+    "bwclk": {36: 9001000, 37: 384, 13: 2520000},
+    "halfbw": {36: 4500000, 37: 384},
+    "qtrbw": {36: 2250000, 37: 384},
+}
+
+
+def xla_description():
+    name = os.environ.get("XSOMA_XLA_DESC", "")
+    if name in ("", "none", "0"):
+        return
+    attrs = XLA_DESCS.get(name) or {int(k): int(v) for k, v in (kv.split("=") for kv in name.split(","))}
+    tag = "desc" + "_".join(f"{k}-{v}" for k, v in sorted(attrs.items()))
+    lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "bin", "libxsdev.so")
+    if not os.path.exists(lib):
+        print(f"XSOMA_XLA_DESC={name}: {lib} is missing (bash native/build_xtk.sh), using real card desc", flush=True)
+        return
+    if lib in os.environ.get("LD_PRELOAD", "") and os.environ.get("XS_CUATTR_ON") == "1":
+        return
+    env = dict(os.environ, LD_PRELOAD=(lib + " " + os.environ.get("LD_PRELOAD", "")).strip(), XS_CUATTR_ON="1")
+    env.update({f"XS_CUATTR_{k}": str(v) for k, v in attrs.items()})
+    env["XSOMA_XLA_DESC_TAG"] = tag
+    sys.stdout.flush()
+    os.execve(sys.executable, list(sys.orig_argv), env)
+
+# Named presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
 # Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
-# best1 = 1 GPU (NablaEngine, fused imagined-step/layer FFI kernels, bf16 deferred WM fits, RMSNorm + Muon policy,
-# mirror-tied below iteration 400). best2 = 2 GPUs (AL layout). best3 = 3 GPUs (AWL layout: actor | world model |
-# persistent CUDA-graph learner). best4 = 4 GPUs (AWL with 2 gradient-averaging learners). best3r = best3 on the strict
-# README clock (no pre-clock library warmup or priming). All v2 forms include decaying LR schedules and staggered episode
-# timeouts for 15-minute stability, and require the Python 3.12 NablaEngine environment (tools/fast_env.sh).
-_E1 = "--pi_lr 5.2e-3 --wm_lr 4.7e-3 --wm_only_iters 18 --pi_ema 0.9 --wm_lr_end 0.25"
-_NET = "--pi_batch 512 --pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms --wm_hidden 512,512 --buffer_steps 50 --physics nabla --track_dense 0.3"
-# --lib_start 1 warms cuBLAS once per GPU before compilation/clock so the first in-clock matmul does not pay library init.
-_LONG = "--pi_lr_end 0.3 --pi_decay_at 300 --pi_decay_len 300 --stagger 1 --lib_start 1"
-# Multi-GPU hyperparameter recipe with low final world-model LR (--wm_lr_end 0.2) to prevent late gradient spikes over 15 min.
-_LO2 = ("--log_every 25 --pi_lr 0.009203 --pi_mom 0.7 --pi_ema 0.9 --pi_clip 1.698 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
-        "--wm_b2 0.99 --wm_gate 4.0 --wm_lr 0.005677 --wm_lr_end 0.2 --wm_decay_at 100 --wm_decay_len 240 --wm_only_iters 7 "
-        "--action_noise 0.2702 --det_share 0.5 --cmd_fresh 0.4011 --warmup_steps 32 --wm_eval 0")
-_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET + " " + _LO2  # 3 and 4 GPUs
-          + " --pi_lr_warm 4 --awl_persist 1 --flat 1 --imag_unroll 48 --awl_pipe 1 --pi_sym 1 --prime 20 --mm_bf16 all --wm_defer 1 " + _LONG)
-# 2 GPUs (layout AL: GPU 0 collects and fits the world model, GPU 1 updates the policy once per iteration).
-_TWO = ("--layout AL --pi_updates 1 --fast 1 --ring 1 --kin 5 --lnk 1 --warm_learn 1 " + _NET + " " + _LO2
-        + " --pi_lr_warm 7 --pi_sym 1 --mm_bf16 all --wm_defer 1 --pi_lr_end 0.3 --pi_decay_at 600 --pi_decay_len 600 --stagger 1")
-# Faded dense velocity-tracking penalty in imagination (--track_dense 0.3, enabled in _NET; pass --track_dense 0 to disable):
-# pseudo-Huber shaping term whose weight fades to zero with the penalty curriculum so long runs optimize the exact published reward.
+# best1 = 1 GPU (NablaEngine, fused step-chunk + FFI kernels, Polar-5 Symblock Muon, mirror-tied WM, curriculum-faded pi_gam,
+# straight-through close_feet_xy gradient surrogate with unchanged official reward). best2 = 2 GPUs (AL). best3/best4 = 3/4 GPUs
+# (AWL with 1/2 gradient-averaging learners). sim2real1/sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
+# GPU architecture auto-tuning in runtime_defaults() adapts Triton GEMM, CPT, and XLA desc for H100/Ada/3090/A5000/A100.
+_K3 = ("XS_LNK_FAST=1 XS_LNK_RB=1 XS_LNK_VEC=1 XS_WM_UNROLL=1 XTK_FASTMATH=1 "
+       "XS_TAIL_SOLES=2 XS_TAIL_SOLE_BIAS=0 XS_TAIL_WM=1 XS_ELU_BF16=1 XSOMA_XLA_DESC=auto")
+_NET = "--pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms --wm_hidden 512,512 --buffer_steps 50 --physics nabla --nabla_cap_points 2 --ns_steps 5 --ns_polar 1"
+_LONG = "--pi_decay_at 280 --pi_decay_len 300 --stagger 1 --lib_start 1"
+_LO2 = ("--log_every 25 --pi_mom 0.7 --pi_ema 0.88 --pi_ema_warm 6 --pi_clip 1.7 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
+        "--wm_b2 0.99 --wm_gate 4.0 --wm_mom 0.85 --wm_window 6 --wm_huber 3.0 --wm_lr 0.0080 --wm_lr_end 0.2 "
+        "--wm_decay_at 100 --wm_decay_len 240 --wm_only_iters 7 --action_noise 0.2702 --det_share 0.5 --cmd_fresh 0.4011 --wm_eval 0")
+_MULTI = ("--fast 1 --ring 1 --kin 5 --lnk 1 --learn_every 0 --pi_ahead 1 --warm_learn 1 " + _NET + " --wm_sym 0 " + _LO2
+          + " --pi_lr 0.0115 --pi_lr_end 0.15 --pi_lr_warm 4 --pi_gam 1.020 --track_dense 0.60 --close_feet_st 0.025 "
+          + "--pi_term_credit 0 --awl_persist 1 --flat 1 --awl_pipe 1 --pi_sym 1 --prime 20 --mm_bf16 all --wm_defer 1 " + _LONG)
+_TWO = ("--layout AL --pi_updates 1 --fast 1 --ring 1 --flat 1 --kin 5 --lnk 1 --warm_learn 1 " + _NET + " --wm_sym 1 " + _LO2
+        + " --pi_batch 512 --horizon 40 --imag_unroll 40 --warmup_steps 8 --pi_lr 0.0115 --pi_lr_end 0.2 --pi_lr_warm 4 "
+        + "--pi_mom 0.80 --wm_lr 0.0090 --pi_gam 1.025 --track_dense 0.50 --close_feet_st 0.025 --pi_term_credit 0 --pi_sym 1 --mm_bf16 all "
+        + "--wm_defer 1 --pi_decay_at 600 --pi_decay_len 600 --stagger 1 --lib_start 1")
 FORMS = {
-    "best1": ("XS_LNK_RB=1", "--layout 1GPU --fast 1 --ring 1 --flat 1 --kin 5 --lnk 1 --imag_unroll 48 " + _NET + " " + _E1
-              + " --wm_decay_at 100 --wm_decay_len 50 --mm_bf16 all --prime 20 --wm_defer 1 --warmup_steps 16 " + _LONG
-              + " --pi_sym 1 --pi_sym_until 400 --pi_mom 0.9 --action_noise 0.2702 --cmd_fresh 0.4011"),
-    "best2": ("", _TWO),
-    # best3 uses 8 warm-up steps (minimum for a full wm_window + 1 = 9 buffer fill). best4 and best3r keep 32.
-    "best3": ("", "--layout AWL --learners 1 " + _MULTI + " --warmup_steps 8"),
-    "best4": ("", "--layout AWL --learners 2 --pi_mean 1 " + _MULTI),
+    "best1": (_K3, "--layout 1GPU --fast 1 --ring 1 --flat 1 --fuse_iter 2 --kin 5 --lnk 1 --pi_updates 1 "
+              + "--pi_batch 768 --wm_batches 2 --wm_batch 1024 --horizon 38 --imag_unroll 38 --pi_gam 1.025 " + _NET + " --wm_sym 1"
+              + " --warmup_steps 8 --wm_only_iters 8 --pi_ema 0.90 --pi_ema_warm 5 --wm_mom 0.85 --wm_window 6 --wm_huber 2.5 "
+              + "--wm_lr 9.0e-3 --wm_lr_end 0.15 --wm_decay_at 50 --wm_decay_len 60 --pi_mom 0.80 --pi_b2 0.90 --wm_b2 0.99 "
+              + "--pi_clip 1.7 --gamma 0.9912 --pi_lr 1.15e-2 --pi_lr_end 0.12 --pi_lr_warm 4 --track_dense 0.50 --close_feet_st 0.025 "
+              + "--pi_term_credit 0 --mm_bf16 all --prime 20 --wm_defer 1 --pi_sym 1 --pi_sym_until 400 --action_noise 0.2702 --cmd_fresh 0.4011 " + _LONG),
+    "best2": (_K3, _TWO),
+    "best3": (_K3, "--layout AWL --learners 1 --pi_batch 512 --horizon 40 --imag_unroll 40 --warmup_steps 8 " + _MULTI),
+    "best4": (_K3, "--layout AWL --learners 2 --pi_mean 1 --awl_rounds 2 --pi_batch 256 --horizon 40 --imag_unroll 40 --warmup_steps 20 " + _MULTI),
 }
 # best3r = best3 on the strict README clock (compilation excluded, first runtime calls inside the clock, overlapped via --first_calls parc).
 FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
+# Hardware-ready sim2real presets (opt-in: full rough terrain s=1.0, 0-30 ms substep delay, speed_limit=1, jerk penalty, 4-ch IMU noise, wider DR).
+FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1] + " --sim2real 1 --close_feet_st 0.05")
+FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1] + " --sim2real 1 --close_feet_st 0.05")
 
 
 def form(argv):
@@ -60,8 +106,14 @@ def form(argv):
 
 
 def runtime_defaults():
-    """Environment variables that JAX reads when it starts, set unless the user already set them: JAX reserves 90 % of the GPU
-    memory up front, and compiled programs carry no Python tracebacks (so the programs in the compilation cache are smaller)."""
+    """Environment variables that JAX reads when it starts, auto-tuned per GPU architecture unless already set."""
+    cc = _gpu_cc()
+    # CPT=8 (2-warp uint4) wins on every tested arch (H100/H200, Blackwell sm_120, Ada, A100, A6000/3090/3080Ti/A5000, 2080 Ti).
+    # Hopper (9,0) uses cuBLAS + bw desc; Blackwell (12,x) uses Triton + bw desc; Ampere/Ada use Triton + native desc.
+    os.environ.setdefault("XS_LNK_CPT", "8")
+    if os.environ.get("XSOMA_XLA_DESC") == "auto":
+        os.environ["XSOMA_XLA_DESC"] = "bw" if (cc == (9, 0) or cc[0] >= 12) else "none"
+    xla_description()
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
     os.environ.setdefault("JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "false")
 

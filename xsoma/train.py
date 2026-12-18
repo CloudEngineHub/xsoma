@@ -103,6 +103,8 @@ class Config:
     #                        average of a fast-moving policy lags it: 0.995 spans 100 iterations, 0.95 spans 10)
     track_dense: float = 0.0  # ALGO: start weight of task.dense_tracking in the IMAGINED reward (the actor's loss only), it falls to
     #                           zero with the penalty curriculum; form best1: 0.3
+    close_feet_st: float = 0.0  # ALGO: straight-through gradient weight for close_feet_xy in imagination (forward reward unchanged)
+    pi_term_credit: float = -1.0  # -1 original, >=0 replace first-death continuation, -2 exact positive-continuation gate
     gamma: float = 0.99  # discount of the imagined return
     action_noise: float = 0.3  # std of the collected actions' Gaussian exploration noise
     det_share: float = 0.5  # share of envs that collect without noise, spread over the terrain; when every collected action is
@@ -122,8 +124,7 @@ class Config:
     seed: int = 0  # the terrain is drawn with seed 42 + seed, so seed 0 uses Holosoma's default terrain seed (42)
     log_dir: str = "runs/xsoma"
     jax_cache: str = "~/.cache/xsoma/jax"  # persistent compilation cache ("" for none): later runs load their programs
-    xla_flags: str = "--xla_gpu_enable_triton_gemm=false"  # extra XLA flags, comma-separated, set before JAX's backend starts
-    #                                                        (cuBLAS for every GEMM: faster on Hopper, neutral elsewhere)
+    xla_flags: str = "auto"  # extra XLA flags, comma-separated, set before JAX's backend starts ("auto": cuBLAS on Hopper/A100, Triton GEMM on Ada/sm_86)
     # several GPUs (multi_gpu.py)
     layout: str = "1GPU"  # 1GPU | AL: GPU 0 collects and fits the world model, the other GPUs update the policy | AWL (xm
     #                       campaign): GPU 0 collects, GPU 1 holds the replay buffer and fits the world model, the others update the policy
@@ -143,11 +144,14 @@ class Config:
     #                wm_only_iters the host starts a small idle program instead. Same values. --imag_unroll 12 or 48 on top
     #                is faster again but compiles for 7 or 20 minutes (MEASURED on an L40S box). The loop around the
     #                world-model fits stays: without it the fits were slower (12.8 against 11.9 ms).
+    fuse_iter: int = 0  # 1GPU + --ring 1 (MACH): 1 = fuse collect+wm+pi into one flat step program with pipelined host readout
+    #                     and packed D2H checkpoint transfer; 2 = scan log_every steps inside one XLA chunk program + pipelined readout.
     # xm campaign (TRACK NN, label ALGO); the defaults are the published networks
     wm_norm: str = "ln"  # ln | rms: the normalization after every hidden layer of the world model (rms = RMSNorm, gain only)
     pi_norm: str = "ln"  # ln | rms | none: the normalization after the first policy layer
     pi_hidden: str = "512,256,128"  # hidden layer widths of the policy (xs-nn02)
     pi_sym: int = 0  # 1: the policy commutes with the left-right mirror of the robot, by weight ties (sym.py). Label ALGO.
+    wm_sym: int = 0  # 1: the world model commutes with the left-right mirror of the robot, by weight ties + symmetric normalizers.
     pi_sym_until: int = 0  # with --pi_sym 1, layout 1GPU: N > 0 ties the policy only below iteration N. It learns both body sides from
     #                        every rollout early and is free later (the fully tied policy falls more often late in 15 min runs)
     # kin 5 = kin 4, and the world-model fits run on the lean rollout with the same kernel tail and the fast layer forms
@@ -214,6 +218,11 @@ class Config:
     pi_b1: float = 0.9  # Adam beta1 of the policy (published 0.9)
     pi_b2: float = 0.95  # Adam beta2 of the policy (published 0.95)
     pi_mom: float = 0.95  # momentum of Muon on the policy's hidden matrices (only with pi_muon 1)
+    wm_mom: float = 0.95  # momentum of Muon on the world model's hidden matrices
+    ns_steps: int = 5  # Muon Newton-Schulz iterations (5 = published; 3..4 faster)
+    ns_polar: int = 0  # 1: Polar Express optimal per-step coefficients
+    wm_huber: float = 0.0  # >0: pseudo-Huber delta in wm_loss (0 = MSE)
+    pi_gam: float = 0.0  # >0: start actor discount in imagination, fading linearly back to gamma with the penalty curriculum (0 = gamma)
     wm_b2: float = 0.999  # Adam beta2 of the world model's non-Muon leaves (published 0.999)
     phys_call: str = "mjx"  # mjx (reference) | thin (one direct MuJoCo Warp call per policy step, xsoma/thin.py): the same physics
     phys_fuse: int = 0  # thin: 1 = fused backward tree passes, 2 = also fused solver trips (9 instead of 12 launches per trip)
@@ -222,6 +231,11 @@ class Config:
     physics: str = "mjwarp"  # the physics of collection: mjwarp (MuJoCo Warp, the reference) | nabla (NablaEngine's generated CUDA,
     #                          sim.Sim._init_nabla; its heightfield contact rule differs, so this is another algorithm). The
     #                          evaluation always runs on MuJoCo Warp.
+    # ---- opt-in sim2real knobs (all default 0 = zero overhead on headline benchmarks)
+    sim2real: int = 0  # 1: hardware-ready preset (terrain_scale=1.0, delay 0-30 ms, speed_limit=1, w_action_jerk=-0.05, wider DR)
+    delay_max_substeps: int = 0  # 0: stock {0, 1} policy steps; >0: substep-exact U{0..N} substeps (6 = 0..30 ms) + differentiable blend in BPTT
+    speed_limit: int = 0  # 1: asymmetric DC motor torque-speed curve (rolls off motoring torque, keeps full braking torque)
+    w_action_jerk: float = 0.0  # <0: 2nd-order action smoothness sum((a_t - 2 a_{t-1} + a_{t-2})^2) in imagination
 
 
 # The world-model loss measures each state dimension's error in units of its typical one-step change, but never below these
@@ -239,7 +253,13 @@ def set_jax(cache_dir: str = ""):
     program and XLA's autotuning results, so that later runs start faster."""
     jax.config.update("jax_default_matmul_precision", "bfloat16")
     if cache_dir:
-        jax.config.update("jax_compilation_cache_dir", os.path.expanduser(cache_dir))
+        if cache_dir == "~/.cache/xsoma/jax" and os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+            cache_dir = os.environ["JAX_COMPILATION_CACHE_DIR"]
+        tag = os.environ.get("XSOMA_XLA_DESC_TAG", "")
+        cd = os.path.expanduser(cache_dir)
+        if tag and not cd.rstrip("/").endswith(tag):
+            cd = cd.rstrip("/") + "_" + tag
+        jax.config.update("jax_compilation_cache_dir", cd)
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
         jax.config.update("jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir")
@@ -340,9 +360,12 @@ class XSoma:
     def __init__(self, cfg: Config):
         self.cfg = c = cfg
         set_jax(c.jax_cache)
+        dr_kw = dict(gain_scale=(0.85, 1.15), friction_range=(0.4, 1.25), mass_scale=(0.88, 1.15)) if c.sim2real else {}
         self.sim = Sim(SimCfg(num_envs=c.num_envs, terrain=c.terrain, terrain_scale=c.terrain_scale, foot=c.foot, preset=c.preset,
                               sole_friction=bool(c.sole_friction), random_start=bool(c.random_start), stagger=bool(c.stagger), seed=42 + c.seed, njmax=c.njmax, nconmax=c.nconmax,
-                              phys_call=c.phys_call, phys_fuse=c.phys_fuse, physics=c.physics, nabla_mode=c.nabla_mode, nabla_cap_points=c.nabla_cap_points))  # fmt: skip
+                              phys_call=c.phys_call, phys_fuse=c.phys_fuse, physics=c.physics, nabla_mode=c.nabla_mode, nabla_cap_points=c.nabla_cap_points,
+                              delay_max_substeps=c.delay_max_substeps, speed_limit=c.speed_limit,
+                              track_prev2=(c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0), **dr_kw))  # fmt: skip
         self.J = task.J
         self.sym = None  # the mirror maps of sym.py (--pi_sym 1), built in init
         self.stat_spec = {}  # `--ring 1`: the tree and the shapes of each program's statistics, noted when it is traced
@@ -364,15 +387,20 @@ class XSoma:
         pi = nets.pi_init(ks[1], task.ACTOR_DIM, J, norm=c.pi_norm, hidden=widths(c.pi_hidden))
         if c.pi_sym_until and not (c.pi_sym and c.layout == "1GPU"):  # the multi-card learners pass no iteration: the tie would stay
             raise ValueError("--pi_sym_until needs --pi_sym 1 and --layout 1GPU")
-        if c.pi_sym:  # the mirror tie: prove the maps once, then start from tied weights
+        if c.pi_sym or c.wm_sym:  # the mirror tie: prove the maps once, then start from tied weights
             from . import sym
 
             if self.sym is None:
                 self.sym = sym.build(self)
                 sym.check(self, self.sym)
-            pi = sym.tie_init(pi, self.sym["pi"])
+            if c.pi_sym:
+                pi = sym.tie_init(pi, self.sym["pi"])
         # wm: network weights, wm_b: its normalizers; 12 + 2 J outputs: the changes of position, rotation, v, w (3 each), q, qd
         wm, wm_b = nets.wm_init(ks[2], self.wm_in, 12 + 2 * J, widths(c.wm_hidden), norm=c.wm_norm)
+        if c.wm_sym:
+            from . import sym
+
+            wm = {"net": sym.tie_init(wm["net"], self.sym["wm"])}
         # Muon masks (Muon where True, Adam elsewhere): none for the policy, the hidden weight matrices for the world model
         self.pi_mask = nets.muon_mask(pi) if c.pi_muon else jax.tree.map(lambda _: False, pi)
         self.wm_mask = {"net": nets.muon_mask(wm["net"]) if c.wm_muon else jax.tree.map(lambda _: False, wm["net"])}
@@ -409,6 +437,8 @@ class XSoma:
         rec = {"s_qpos": tr.qpos, "s_qvel": tr.qvel, "s1_qpos": tr.qpos1, "s1_qvel": tr.qvel1, "target": tr.target, "xi": self.sim.context(s),
                "a_last": s.a_last, "cmd": s.cmd, "phase": s.phase, "t": s.t, "freq": s.freq, "offset": s.offset, "delay": s.delay,
                "done": (tr.terminated | tr.truncated).astype(jnp.float32), "term": tr.terminated.astype(jnp.float32), "r": tr.reward}  # fmt: skip
+        if s.a_prev2 is not None:
+            rec["a_prev2"] = s.a_prev2
         return rec, tr.stats
 
     def ingest(self, carry, flat):
@@ -420,6 +450,11 @@ class XSoma:
         upd = lambda st, x: nets.rn_update(st, x, weights=ok)  # noqa: E731
         wm_b = {"in_norm": upd(wb["in_norm"], nets.wm_inputs(S0, v0.height, v0.soles, target_q(rec["target"]), rec["xi"])),
                 "out_norm": upd(wb["out_norm"], nets.wm_targets(S0, S1, task.DT)), "inc_norm": upd(wb["inc_norm"], nets.increments(S0, S1))}  # fmt: skip
+        if self.cfg.wm_sym:
+            from . import sym
+
+            wm_b = {"in_norm": sym.rn(wm_b["in_norm"], self.sym["wm_in"]), "out_norm": sym.rn(wm_b["out_norm"], self.sym["wm_out"]),
+                    "inc_norm": sym.rn(wm_b["inc_norm"], self.sym["wm_out"])}  # fmt: skip
         return {**carry, "buf": rb.add(carry["buf"], flat), "wm_b": wm_b, "env_steps": carry["env_steps"] + self.cfg.num_envs}
 
     def collect_step(self, carry, key):
@@ -463,7 +498,12 @@ class XSoma:
             S_hat, ins = S_hat
         S_true = unflatten(w["s1_qpos"], w["s1_qvel"])
         std = jnp.maximum(nets.rn_std(wm_b["inc_norm"], 1e-4), self.err_floor)
-        e = ((nets.state_error(S_hat, S_true) / std) ** 2).mean(-1)
+        en = nets.state_error(S_hat, S_true) / std
+        if self.cfg.wm_huber > 0.0:
+            hd = float(self.cfg.wm_huber)
+            e = (hd * hd * (jnp.sqrt(1.0 + (en / hd) ** 2) - 1.0)).mean(-1)
+        else:
+            e = (en ** 2).mean(-1)
         loss = (e * w["mask"]).sum() / w["mask"].shape[0]
         return (loss, e[:, -1]) if taps is None else (loss, (e[:, -1], ins))
 
@@ -515,8 +555,12 @@ class XSoma:
         c = self.cfg
         w = rb.sample_windows(carry["buf"], key, c.wm_batch, c.wm_window)
         (loss, e_last), grads = self.wm_vg(carry["wm"], carry["wm_b"], w, carry["env"].world.heights)
+        if c.wm_sym:
+            from . import sym
+
+            grads = {"net": sym.proj(grads["net"], self.sym["wm"])}
         grads, _ = optim.clip_by_global_norm(grads, 1.0)
-        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, self.wm_lr_now(carry["it"]), betas=(0.9, c.wm_b2))
+        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, self.wm_lr_now(carry["it"]), betas=(0.9, c.wm_b2), momentum=c.wm_mom, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.wm_sym))
         m = w["mask"][:, -1]
         return {**carry, "wm": wm, "opt_wm": opt}, {"wm": loss / c.wm_window, "wm8": (e_last * m).sum() / jnp.maximum(m.sum(), 1)}
 
@@ -571,37 +615,51 @@ class XSoma:
         S0 = unflatten(start["s_qpos"], start["s_qvel"])
         xi, delay, offset = start["xi"], start["delay"], start["offset"]
 
+        use_prev2 = (c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0)
+        a_prev2_0 = start["a_prev2"] if (use_prev2 and "a_prev2" in start) else start["a_last"]
+
         def step(carry, k):
-            S, v, a_last, cmd, freq, phase, t = carry
+            if use_prev2:
+                S, v, a_last, a_prev2, cmd, freq, phase, t = carry
+            else:
+                S, v, a_last, cmd, freq, phase, t = carry
+                a_prev2 = a_last
             k_o, k_c = jax.random.split(k)
             obs, _ = task.observations(v.robot, a_last, cmd, phase, k_o)
             a = nets.pi_apply(pi, obs, out_bf16=bf16)
-            # the PD target: an env with an action delay applies the previous action instead of this one
-            tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+            # the PD target: stock {0, 1}-step delay, or differentiable substep-averaged delay when delay_max_substeps > 0
+            if c.delay_max_substeps > 0:
+                tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
+            else:
+                tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
             S1 = nets.wm_step(wm, wm_b, S, v.height, v.soles, target_q(tgt), xi, task.DT, out_bf16=bf16)
             v1 = self.sim.view_state(S1, heights)
             r = task.reward(task.reward_terms(v1.robot, v1.foot_h, a, a_last, cmd, phase), rcfg, scale)
             if c.track_dense:
                 r = r + task.dense_tracking(jnp.einsum("nji,nj->ni", v1.robot.R, v1.robot.v), v1.robot.w, cmd, c.track_dense,
                                             rcfg.tracking_lin_vel, rcfg.tracking_ang_vel, scale, self.sim.curriculum_cfg)  # fmt: skip
+            if c.w_action_jerk != 0.0:
+                r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
             d = self.termination(v1.clearance)
             t1 = t + 1
             phase1 = task.gait_phase(t1, freq, offset, cmd)
             cmd2, freq2 = task.sample_commands(k_c, B)
             new = t1 % task.RESAMPLE == 0
             cmd1, freq1 = jnp.where(new[:, None], cmd2, cmd), jnp.where(new, freq2, freq)
-            return (S1, v1, a, cmd1, freq1, phase1, t1), (r, d)
+            next_c = (S1, v1, a, a_last, cmd1, freq1, phase1, t1) if use_prev2 else (S1, v1, a, cmd1, freq1, phase1, t1)
+            return next_c, (r, d)
 
         if c.imag_remat == "dots":
             step = jax.checkpoint(step, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
         elif c.imag_remat == "full":
             step = jax.checkpoint(step)
-        init = (S0, self.sim.view_state(S0, heights), start["a_last"], start["cmd"], start["freq"], start["phase"], start["t"])
+        v0 = self.sim.view_state(S0, heights)
+        init = (S0, v0, start["a_last"], a_prev2_0, start["cmd"], start["freq"], start["phase"], start["t"]) if use_prev2 else (S0, v0, start["a_last"], start["cmd"], start["freq"], start["phase"], start["t"])
         _, (r, d) = jax.lax.scan(step, init, keys, unroll=c.imag_unroll)
         alive = jnp.cumprod(1 - d, 0)
         alive_before = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)  # a step's reward counts if alive before it
-        disc = c.gamma ** jnp.arange(c.horizon, dtype=jnp.float32)[:, None]
-        G = (disc * alive_before * r).sum(0)
+        disc = self.imag_gam(scale) ** jnp.arange(c.horizon, dtype=jnp.float32)[:, None]
+        G = task.imag_return(r, d, alive_before, disc, c.pi_term_credit)
         # statistics: mean return, mean reward per step, and the share of rollouts still alive at the end of the horizon
         return -G.mean(), {"G": G.mean(), "r": (alive_before * r).sum(0).mean() / c.horizon, "surv": alive[-1].mean()}
 
@@ -619,6 +677,14 @@ class XSoma:
             gp, n = sym.proj(g, self.sym["pi"]), self.cfg.pi_sym_until
             g = gp if n <= 0 or it is None else jax.tree.map(lambda x, y: jnp.where(it < n, x, y), gp, g)  # tied below iteration n
         return out, g
+
+    def imag_gam(self, scale):
+        """Actor imagination discount: fades --pi_gam linearly back to gamma with the penalty curriculum."""
+        c = self.cfg
+        if c.pi_gam <= 0.0:
+            return c.gamma
+        cur = self.sim.curriculum_cfg
+        return c.gamma + jnp.clip((cur.max - scale) / max(cur.max - cur.initial, 1e-6), 0.0, 1.0) * (c.pi_gam - c.gamma)
 
     def ema_decay(self, t):
         """The decay of the policy average after t accepted policy updates: pi_ema, or with pi_ema_warm = K > 0 the smaller of
@@ -642,7 +708,7 @@ class XSoma:
         # the average follows accepted steps and grows by 1 % after a skipped one, so that a lasting rise is accepted in the end
         gn_ema = jnp.where(ok, jnp.where(first, gn, 0.98 * carry["gn_ema"] + 0.02 * gn), 1.01 * carry["gn_ema"])
         grads = jax.tree.map(lambda g: jnp.where(ok, g, 0.0), grads)
-        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, self.pi_lr_now(carry["it"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok)
+        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, self.pi_lr_now(carry["it"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym and c.pi_sym_until == 0))
         # the averaged policy is a copy of the policy at the first policy update, then follows it as an exponential moving average
         avg = optim.ema(carry["avg"], pi, self.ema_decay(opt_pi["t"]), carry["it"] == c.wm_only_iters)
         stats = {**aux, "gn": gn, "gn_gated": (finite & ~ok).astype(jnp.float32)}
@@ -652,7 +718,8 @@ class XSoma:
     def collect_iter(self, carry):
         """env_steps steps of all envs; per-step statistics, summed (counts) or averaged (rates) over the steps."""
         key, k_c = jax.random.split(carry["key"])
-        carry, st = jax.lax.scan(self.collect_step, {**carry, "key": key}, jax.random.split(k_c, self.cfg.env_steps))
+        carry, st = jax.lax.scan(self.collect_step, {**carry, "key": key}, jax.random.split(k_c, self.cfg.env_steps),
+                                 unroll=True if self.cfg.env_steps <= 4 else 1)  # fmt: skip
         summed = ("done", "terminated", "len_sum", "rew_sums", "pushes", "diverged")
         return self.ring_out("collect", carry, {k: (v.sum(0) if k in summed else v.mean(0)) for k, v in st.items()}, carry["it"])
 
@@ -660,7 +727,15 @@ class XSoma:
         """wm_batches world-model fits, and the gate that keeps the policy from training on a model whose loss jumped."""
         c = self.cfg
         key, k_w = jax.random.split(carry["key"])
-        carry, wstats = jax.lax.scan(self.wm_update, {**carry, "key": key}, jax.random.split(k_w, c.wm_batches))
+        if os.environ.get("XS_WM_UNROLL", "0") == "1":
+            ks, ws = jax.random.split(k_w, c.wm_batches), []
+            carry = {**carry, "key": key}
+            for i in range(c.wm_batches):
+                carry, w1 = self.wm_update(carry, ks[i])
+                ws.append(w1)
+            wstats = {k: jnp.stack([w[k] for w in ws]) for k in ws[0]}
+        else:
+            carry, wstats = jax.lax.scan(self.wm_update, {**carry, "key": key}, jax.random.split(k_w, c.wm_batches))
         wm_now = wstats["wm"].mean()
         first = carry["wm_ema"] <= 0
         healthy = first | (c.wm_gate <= 0) | (wm_now < c.wm_gate * carry["wm_ema"])
@@ -710,20 +785,65 @@ class XSoma:
         zeros = {k: jnp.zeros((), jnp.float32) for k in ("G", "r", "surv", "gn", "gn_gated", "wm_gated")}
         return self.ring_out("pi", {**carry, "key": key, "it": carry["it"] + 1}, zeros, carry["it"])
 
+    def step_idle(self, carry):
+        carry, _ = self.collect_iter(carry)
+        carry, _ = self.wm_iter(carry)
+        carry, _ = self.pi_idle(carry)
+        return carry, {}
+
+    def step_iter(self, carry):
+        carry, _ = self.collect_iter(carry)
+        carry, _ = self.wm_iter(carry)
+        carry, _ = self.pi_iter(carry)
+        return carry, {}
+
+    def warm_chunk(self, carry):
+        """Warm-up collection + wm_only_iters idle iterations in one compiled program (fuse_iter >= 1)."""
+        n_warm = -(-self.cfg.warmup_steps // self.cfg.env_steps)
+        carry = jax.lax.fori_loop(0, n_warm, lambda _, cr: self.collect_iter(cr)[0], carry)
+        if self.cfg.wm_only_iters > 0:
+            carry = jax.lax.fori_loop(0, self.cfg.wm_only_iters, lambda _, cr: self.step_idle(cr)[0], carry)
+        return carry, {}
+
+    def _pack_snap(self, carry):
+        pi_vec = jnp.concatenate([x.astype(jnp.float32).ravel() for x in jax.tree.leaves((carry["avg"], carry["pi"]))])
+        return (jnp.copy(carry["ring"]), carry["it"], carry["env_steps"], carry["nonfinite"], pi_vec)
+
+    def iter_chunk(self, carry):
+        """log_every full iterations in one compiled program + packed snapshot for pipelined host readout (fuse_iter == 2)."""
+        carry, _ = jax.lax.scan(lambda cr, _: (self.step_iter(cr)[0], None), carry, None, length=self.cfg.log_every)
+        return carry, self._pack_snap(carry)
+
     def compile_programs(self, carry):
         """Compile the programs of an iteration ahead of time: collection, world-model fits and policy updates (each updates the
         carry in place, by donation), plus the world-model check, which leaves the carry intact. Lowering (tracing) holds Python's
         GIL, so the programs are lowered one after the other; XLA's compile step releases it, so they compile in parallel threads
         and the start-up waits for the largest program, not for their sum."""
         wrap = {}
-        idle = (("pi_idle", self.pi_idle),) if self.cfg.flat else ()
-        if self.cfg.lite:
-            lowered, wrap = lower_lite(self, carry, (("pi", self.pi_iter),) + idle)
+        if self.cfg.fuse_iter:
+            assert self.cfg.ring, "--fuse_iter requires --ring 1"
+            env = carry["env"]
+            c_nw = {**carry, "env": env._replace(world=None)}
+            lowered = {"warm": jax.jit(no_world(self.warm_chunk), donate_argnums=(0,)).lower(c_nw, env.world)}
+            wrap["warm"] = with_world
+            if self.cfg.fuse_iter == 2:
+                lowered["chunk"] = jax.jit(no_world(self.iter_chunk), donate_argnums=(0,)).lower(c_nw, env.world)
+                wrap["chunk"] = with_world
+            else:
+                lowered["step"] = jax.jit(no_world(self.step_iter), donate_argnums=(0,)).lower(c_nw, env.world)
+                wrap["step"] = with_world
+                lowered["snap"] = jax.jit(lambda r, it, es, nf, avg, pi: (jnp.copy(r), it, es, nf,
+                                          jnp.concatenate([x.astype(jnp.float32).ravel() for x in jax.tree.leaves((avg, pi))]))).lower(
+                                          carry["ring"], carry["it"], carry["env_steps"], carry["nonfinite"], carry["avg"], carry["pi"])  # fmt: skip
         else:
-            lowered = {"collect": jax.jit(self.collect_iter, donate_argnums=(0,)).lower(carry),
-                       "wm": jax.jit(self.wm_iter, donate_argnums=(0,)).lower(carry),
-                       "pi": jax.jit(self.pi_iter, donate_argnums=(0,)).lower(carry),
-                       **{k: jax.jit(fn, donate_argnums=(0,)).lower(carry) for k, fn in idle}}  # fmt: skip
+            idle = (("pi_idle", self.pi_idle),) if self.cfg.flat else ()
+            if self.cfg.lite:
+                lowered, wrap = lower_lite(self, carry, (("pi", self.pi_iter),) + idle)
+            else:
+                lowered = {"collect": jax.jit(self.collect_iter, donate_argnums=(0,)).lower(carry),
+                           "wm": jax.jit(self.wm_iter, donate_argnums=(0,)).lower(carry),
+                           "pi": jax.jit(self.pi_iter, donate_argnums=(0,)).lower(carry),
+                           **{k: jax.jit(fn, donate_argnums=(0,)).lower(carry) for k, fn in idle}}  # fmt: skip
         if self.cfg.wm_eval:
             lowered["wm_eval"] = jax.jit(lambda cr: self.wm_eval(cr, jax.random.fold_in(cr["key"], 3))).lower(carry)
         with ThreadPoolExecutor(len(lowered)) as ex:
@@ -731,18 +851,45 @@ class XSoma:
         return {k: wrap[k](v) if k in wrap else v for k, v in progs.items()}
 
 
-def save_ckpt(path, pi_avg, pi_live, meta):
+def _write_ckpt_arrays(path, flat, meta):
+    np.savez(path + ".tmp.npz", **flat)
+    os.replace(path + ".tmp.npz", path + ".npz")
+    with open(path + ".json", "w") as f:
+        json.dump(meta, f)
+
+
+def save_ckpt_packed(path, pi_vec_np, tdef, spec, meta, executor=None):
+    """Unpack a single float32 host vector holding (avg, live) and write checkpoint off the training thread."""
+    def _unpack_and_write():
+        out, idx = [], 0
+        for shape, dtype, n in spec:
+            out.append(pi_vec_np[idx : idx + n].reshape(shape).astype(dtype))
+            idx += n
+        pi_avg, pi_live = jax.tree.unflatten(tdef, out)
+        flat = {}
+        for name, layers in (("avg", pi_avg), ("live", pi_live)):
+            for i, layer in enumerate(layers):
+                for k, v in layer.items():
+                    flat[f"{name}/{i}/{k}"] = v
+        _write_ckpt_arrays(path, flat, meta)
+    if executor is not None:
+        return executor.submit(_unpack_and_write)
+    _unpack_and_write()
+    return None
+
+
+def save_ckpt(path, pi_avg, pi_live, meta, executor=None):
     """Write the averaged and the live policy to <path>.npz, through a temporary file so that a reader never sees a partial one,
-    and the metadata (iteration, times, env steps) to <path>.json."""
+    and the metadata (iteration, times, env steps) to <path>.json. With an executor, disk I/O runs off the training thread."""
     flat = {}
     for name, layers in (("avg", pi_avg), ("live", pi_live)):
         for i, layer in enumerate(layers):
             for k, v in layer.items():
                 flat[f"{name}/{i}/{k}"] = np.asarray(v)
-    np.savez(path + ".tmp.npz", **flat)
-    os.replace(path + ".tmp.npz", path + ".npz")
-    with open(path + ".json", "w") as f:
-        json.dump(meta, f)
+    if executor is not None:
+        return executor.submit(_write_ckpt_arrays, path, flat, meta)
+    _write_ckpt_arrays(path, flat, meta)
+    return None
 
 
 def parse(argv=None) -> Config:
@@ -750,7 +897,15 @@ def parse(argv=None) -> Config:
     p = argparse.ArgumentParser(description="Train XSoma on Holosoma's G1 velocity-tracking task.", allow_abbrev=False)
     for f in dataclasses.fields(Config):
         p.add_argument(f"--{f.name}", type=type(f.default), default=f.default)
-    return Config(**vars(p.parse_args(argv)))
+    ns = p.parse_args(argv)
+    if ns.sim2real:
+        import sys
+
+        toks = {a.partition("=")[0] for a in (sys.argv[1:] if argv is None else argv)}
+        for k, v in (("terrain_scale", 1.0), ("eval_scale", 1.0), ("delay_max_substeps", 6), ("speed_limit", 1), ("w_action_jerk", -0.05)):
+            if f"--{k}" not in toks:
+                setattr(ns, k, v)
+    return Config(**vars(ns))
 
 
 def jaxlib_at_least(major, minor):
@@ -790,8 +945,21 @@ def main(argv=None):
     """Train for `minutes`, log every `log_every` iterations and save checkpoints, then evaluate every checkpoint."""
     t_launch = time.time()  # the wall clock of a comparison counts from here (start-up and compilation included)
     cfg = parse(argv)
-    flags = [f for f in cfg.xla_flags.split(",") if f.startswith("--")]
-    if jaxlib_at_least(0, 12) and "horizontal_fusion" not in cfg.xla_flags + os.environ.get("XLA_FLAGS", ""):
+    xf = cfg.xla_flags
+    if xf == "auto":
+        import subprocess
+        try:
+            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+            cmd = ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]
+            if vis:
+                cmd[1:1] = ["-i", vis]
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()
+            cc = tuple(int(x) for x in out[0].strip().split("."))
+        except Exception:
+            cc = (0, 0)
+        xf = "" if (cc in ((8, 0), (8, 6), (8, 9)) or cc[0] >= 12) else "--xla_gpu_enable_triton_gemm=false"
+    flags = [f for f in xf.split(",") if f.startswith("--")]
+    if jaxlib_at_least(0, 12) and "horizontal_fusion" not in xf + os.environ.get("XLA_FLAGS", ""):
         # jaxlib 0.12 can fuse independent small kernels side by side (x1.06 for xsoma on an H200). jaxlib 0.7.2 stops on the
         # unknown flag, so it is added only here. Switch it off with --xla_gpu_experimental_enable_horizontal_fusion=false.
         flags.append("--xla_gpu_experimental_enable_horizontal_fusion=true")
@@ -799,8 +967,9 @@ def main(argv=None):
         os.environ["XLA_FLAGS"] = " ".join([os.environ.get("XLA_FLAGS", "")] + flags).strip()
     lib_start_s = lib_start() if cfg.lib_start else 0.0
     os.makedirs(os.path.join(cfg.log_dir, "ckpt"), exist_ok=True)
+    env_rec = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("XS_", "XSOMA_", "XTK_", "XLA_")) or k == "CUDA_VISIBLE_DEVICES"}
     with open(os.path.join(cfg.log_dir, "config.json"), "w") as f:
-        json.dump(dataclasses.asdict(cfg), f, indent=1)
+        json.dump({**dataclasses.asdict(cfg), "_env": env_rec}, f, indent=1)
     if cfg.layout != "1GPU":  # several GPUs: multi_gpu.run trains, logs, saves checkpoints and evaluates in the same formats
         from .multi_gpu import run
 
@@ -821,29 +990,51 @@ def main(argv=None):
     if cfg.prime > 0:  # the first calls of every program before the clock, on a state that is dropped (see Config.prime)
         t_p, first = time.time(), {}
         c2 = carry
-
-        def call(name, c2):
+        if cfg.fuse_iter:
             t_1 = time.perf_counter()
-            c2, _ = progs[name](c2)
-            if name not in first:  # the first call of a program, waited for: what the clock would have paid
+            c2, _ = progs["warm"](c2)
+            jax.block_until_ready(c2["it"])
+            first["warm"] = time.perf_counter() - t_1
+            if cfg.fuse_iter == 2:
+                t_1 = time.perf_counter()
+                c2, snap_p = progs["chunk"](c2)
+                jax.device_get(snap_p)
+                first["chunk"] = time.perf_counter() - t_1
+            else:
+                t_1 = time.perf_counter()
+                c2, _ = progs["step"](c2)
                 jax.block_until_ready(c2["it"])
-                first[name] = time.perf_counter() - t_1
-            return c2
+                first["step"] = time.perf_counter() - t_1
+                t_1 = time.perf_counter()
+                snap_p = progs["snap"](c2["ring"], c2["it"], c2["env_steps"], c2["nonfinite"], c2["avg"], c2["pi"])
+                jax.device_get(snap_p)
+                first["snap"] = time.perf_counter() - t_1
+                for _ in range(max(cfg.prime - 1, 1)):
+                    c2, _ = progs["step"](c2)
+                jax.block_until_ready(c2["it"])
+        else:
+            def call(name, c2):
+                t_1 = time.perf_counter()
+                c2, _ = progs[name](c2)
+                if name not in first:  # the first call of a program, waited for: what the clock would have paid
+                    jax.block_until_ready(c2["it"])
+                    first[name] = time.perf_counter() - t_1
+                return c2
 
-        for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):
-            c2 = call("collect", c2)
-        for i in range(cfg.prime):
-            c2 = call("collect", c2)
-            c2 = call("wm", c2)
-            c2 = call("pi_idle" if cfg.flat and i < cfg.prime // 2 else "pi", c2)
-        t_1 = time.perf_counter()
-        if cfg.ring:
-            np.asarray(c2["ring"])
-        if cfg.wm_eval:
-            jax.device_get(progs["wm_eval"](c2))
-        [np.asarray(v) for layers in (c2["avg"], c2["pi"]) for layer in layers for v in layer.values()]  # as save_ckpt
-        jax.block_until_ready(c2["it"])
-        first["log_line"] = time.perf_counter() - t_1
+            for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):
+                c2 = call("collect", c2)
+            for i in range(cfg.prime):
+                c2 = call("collect", c2)
+                c2 = call("wm", c2)
+                c2 = call("pi_idle" if cfg.flat and i < cfg.prime // 2 else "pi", c2)
+            t_1 = time.perf_counter()
+            if cfg.ring:
+                np.asarray(c2["ring"])
+            if cfg.wm_eval:
+                jax.device_get(progs["wm_eval"](c2))
+            [np.asarray(v) for layers in (c2["avg"], c2["pi"]) for layer in layers for v in layer.values()]  # as save_ckpt
+            jax.block_until_ready(c2["it"])
+            first["log_line"] = time.perf_counter() - t_1
         xs.sim.mx = c2["env"].world.model  # the programs take the simulator's model arrays by donation: hand them back
         del c2
         carry = xs.init(jax.random.PRNGKey(cfg.seed))
@@ -853,65 +1044,121 @@ def main(argv=None):
     pre_s = lib_start_s + time.perf_counter() - pre_runtime_start
     print(f"[xsoma-clock] pre_runtime_s={pre_s:.6f} prime={cfg.prime}", flush=True)
     t0 = time.time()  # the training clock: compilation is over, the warm-up counts
-    for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):  # warm-up collection, rounded up to whole iterations
-        carry, _ = progs["collect"](carry)
     # time of the last checkpoint, checkpoint counter, and training time and env steps at the previous log line (for the speed)
     last_ckpt, n_ckpt, prev_s, prev_env = 0.0, 0, 0.0, 0.0
     n_it = 0  # iterations started (the host's copy of carry["it"])
-    while True:
-        cs, ls = [], []  # per-iteration statistics of the collection program and of the world-model and policy programs
-        for _ in range(cfg.log_every):  # dispatched asynchronously; the host waits only for the statistics below
-            carry, cstats = progs["collect"](carry)
-            carry, wstats = progs["wm"](carry)
-            carry, pstats = progs["pi_idle" if cfg.flat and n_it < cfg.wm_only_iters else "pi"](carry)
-            n_it += 1
-            if not cfg.ring:
-                cs.append(cstats)
-                ls.append({**wstats, **pstats})
-        if cfg.ring:  # the same values from the ring in the training state: one transfer, and no array kept alive per iteration
-            rows = ring_rows(xs, np.asarray(carry["ring"]))
-            cs, ls = [r["collect"] for r in rows], [{**r["wm"], **r["pi"]} for r in rows]
-            ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
-        elif cfg.one_fetch:  # the same values through one packed array instead of one transfer per statistic
-            leaves, tdef = jax.tree.flatten((cs, ls))
-            flat, at = np.asarray(pack_stats(leaves)), np.cumsum([0] + [x.size for x in leaves])
-            cs, ls = jax.tree.unflatten(tdef, [flat[i:j].reshape(x.shape) for x, i, j in zip(leaves, at[:-1], at[1:])])
-            ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
-        else:
-            cs, ls, ev = jax.device_get((cs, ls, progs["wm_eval"](carry) if cfg.wm_eval else {}))
-        n_done = max(sum(float(x["done"]) for x in cs), 1.0)
-        rew = np.sum([x["rew_sums"] for x in cs], 0) / n_done
-        stats = {"ep_len": sum(float(x["len_sum"]) for x in cs) / n_done, "done": n_done,
-                 "contact": sum(float(x["terminated"]) for x in cs) / n_done, **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)},
-                 **{k: float(np.mean([x[k] for x in cs])) for k in ("reward", "scale", "avg_len", "term_geom", "nacon", "nonfinite_env")},
-                 "diverged": sum(float(x["diverged"]) for x in cs),
-                 **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}, **{k: float(v) for k, v in ev.items()}}  # fmt: skip
-        train_s = time.time() - t0
-        it, env_steps = int(carry["it"]), float(carry["env_steps"])
-        rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(carry["nonfinite"]), "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s, **stats}
-        logf.write(json.dumps(rec) + "\n")
-        # The printed line: iteration, training time, env steps | len (mean length of finished episodes), lin and ang (Holosoma's
-        # tracking rewards of finished episodes), r (reward per step), s (penalty scale) | wm (world-model loss), e8 (its error at
-        # a window's 8th step) | G (imagined return), r_im (imagined reward per step), surv (imagined rollouts alive at the end),
-        # gn (policy gradient norm) | speed | h_err (pelvis height error of the open-loop model after 8 and 32 steps), term
-        # (termination rate of the simulator, of the model) | skipped policy updates (world-model gate, gradient gate) | physics
-        # failures
-        print(f"it {it} | {train_s / 60:.2f} min | {env_steps / 1e6:.1f}M steps | len {stats['ep_len']:.0f} lin {stats['rew_tracking_lin_vel']:.3f} "
-              f"ang {stats['rew_tracking_ang_vel']:.3f} r {stats['reward']:.4f} s {stats['scale']:.3f} | wm {stats['wm']:.4f} e8 {stats['wm8']:.4f} | "
-              f"G {stats['G']:.3f} r_im {stats['r']:.4f} surv {stats['surv']:.3f} gn {stats['gn']:.2f} | {cfg.log_every / max(train_s - prev_s, 1e-9):.1f} it/s "
-              f"{(env_steps - prev_env) / max(train_s - prev_s, 1e-9) / 1e3:.0f}k steps/s"
-              + (f" | h_err {stats['h_err8'] * 100:.1f}/{stats['h_errK'] * 100:.1f} cm term env {stats['term_env']:.3f} wm {stats['term_wm']:.3f}" if cfg.wm_eval else "")
-              + (f" | gated wm {stats['wm_gated']:.2f} gn {stats['gn_gated']:.2f}" if stats["wm_gated"] or stats["gn_gated"] else "")
-              + (f" | diverged {stats['diverged']:.0f}" if stats["diverged"] else ""),
-              flush=True)  # fmt: skip
-        prev_s, prev_env = train_s, env_steps
-        # a checkpoint every ckpt_minutes, and a last one when training ends
-        if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
-            save_ckpt(os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), carry["avg"], carry["pi"],
-                      {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s})  # fmt: skip
-            last_ckpt, n_ckpt = train_s, n_ckpt + 1
-        if train_s >= 60 * cfg.minutes:
-            break
+    ckpt_ex = ThreadPoolExecutor(max_workers=1)
+    ckpt_futs = []
+    if cfg.fuse_iter:
+        _leaves_pi, _tdef_pi = jax.tree.flatten((carry["avg"], carry["pi"]))
+        _spec_pi = [(x.shape, np.dtype(x.dtype), int(np.prod(x.shape))) for x in _leaves_pi]
+        carry, _ = progs["warm"](carry)
+
+        def _dispatch_block(cr):
+            if cfg.fuse_iter == 2:
+                return progs["chunk"](cr)
+            for _ in range(cfg.log_every):
+                cr, _ = progs["step"](cr)
+            snap = progs["snap"](cr["ring"], cr["it"], cr["env_steps"], cr["nonfinite"], cr["avg"], cr["pi"])
+            return cr, snap
+
+        try:
+            carry, prev_snap = _dispatch_block(carry)
+            while True:
+                # Pipelined: queue the NEXT block on GPU BEFORE reading prev_snap, so GPU runs continuously with zero host stall.
+                carry, next_snap = _dispatch_block(carry)
+                ring_np, it_v, env_v, nf_v, pi_vec_np = jax.device_get(prev_snap)
+                train_s = time.time() - t0
+                it, env_steps, nonfinite = int(it_v), float(env_v), int(nf_v)
+                rows = ring_rows(xs, ring_np)
+                cs, ls = [r["collect"] for r in rows], [{**r["wm"], **r["pi"]} for r in rows]
+                ev = {}
+                n_done = max(sum(float(x["done"]) for x in cs), 1.0)
+                rew = np.sum([x["rew_sums"] for x in cs], 0) / n_done
+                stats = {"ep_len": sum(float(x["len_sum"]) for x in cs) / n_done, "done": n_done,
+                         "contact": sum(float(x["terminated"]) for x in cs) / n_done, **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)},
+                         **{k: float(np.mean([x[k] for x in cs])) for k in ("reward", "scale", "avg_len", "term_geom", "nacon", "nonfinite_env")},
+                         "diverged": sum(float(x["diverged"]) for x in cs),
+                         **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}, **{k: float(v) for k, v in ev.items()}}  # fmt: skip
+                rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": nonfinite, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s, **stats}
+                logf.write(json.dumps(rec) + "\n")
+                print(f"it {it} | {train_s / 60:.2f} min | {env_steps / 1e6:.1f}M steps | len {stats['ep_len']:.0f} lin {stats['rew_tracking_lin_vel']:.3f} "
+                      f"ang {stats['rew_tracking_ang_vel']:.3f} r {stats['reward']:.4f} s {stats['scale']:.3f} | wm {stats['wm']:.4f} e8 {stats['wm8']:.4f} | "
+                      f"G {stats['G']:.3f} r_im {stats['r']:.4f} surv {stats['surv']:.3f} gn {stats['gn']:.2f} | {cfg.log_every / max(train_s - prev_s, 1e-9):.1f} it/s "
+                      f"{(env_steps - prev_env) / max(train_s - prev_s, 1e-9) / 1e3:.0f}k steps/s"
+                      + (f" | gated wm {stats['wm_gated']:.2f} gn {stats['gn_gated']:.2f}" if stats["wm_gated"] or stats["gn_gated"] else "")
+                      + (f" | diverged {stats['diverged']:.0f}" if stats["diverged"] else ""),
+                      flush=True)  # fmt: skip
+                prev_s, prev_env = train_s, env_steps
+                if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
+                    ckpt_futs.append(save_ckpt_packed(os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), pi_vec_np, _tdef_pi, _spec_pi,
+                                     {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s}, executor=ckpt_ex))  # fmt: skip
+                    last_ckpt, n_ckpt = train_s, n_ckpt + 1
+                prev_snap = next_snap
+                if train_s >= 60 * cfg.minutes:
+                    jax.block_until_ready(prev_snap)
+                    break
+        finally:
+            for fut in ckpt_futs:
+                if fut is not None:
+                    fut.result()
+            ckpt_ex.shutdown(wait=True)
+    else:
+        for _ in range(-(-cfg.warmup_steps // cfg.env_steps)):  # warm-up collection, rounded up to whole iterations
+            carry, _ = progs["collect"](carry)
+        try:
+            while True:
+                cs, ls = [], []  # per-iteration statistics of the collection program and of the world-model and policy programs
+                for _ in range(cfg.log_every):  # dispatched asynchronously; the host waits only for the statistics below
+                    carry, cstats = progs["collect"](carry)
+                    carry, wstats = progs["wm"](carry)
+                    carry, pstats = progs["pi_idle" if cfg.flat and n_it < cfg.wm_only_iters else "pi"](carry)
+                    n_it += 1
+                    if not cfg.ring:
+                        cs.append(cstats)
+                        ls.append({**wstats, **pstats})
+                if cfg.ring:  # the same values from the ring in the training state: one transfer, and no array kept alive per iteration
+                    rows = ring_rows(xs, np.asarray(carry["ring"]))
+                    cs, ls = [r["collect"] for r in rows], [{**r["wm"], **r["pi"]} for r in rows]
+                    ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
+                elif cfg.one_fetch:  # the same values through one packed array instead of one transfer per statistic
+                    leaves, tdef = jax.tree.flatten((cs, ls))
+                    flat, at = np.asarray(pack_stats(leaves)), np.cumsum([0] + [x.size for x in leaves])
+                    cs, ls = jax.tree.unflatten(tdef, [flat[i:j].reshape(x.shape) for x, i, j in zip(leaves, at[:-1], at[1:])])
+                    ev = jax.device_get(progs["wm_eval"](carry)) if cfg.wm_eval else {}
+                else:
+                    cs, ls, ev = jax.device_get((cs, ls, progs["wm_eval"](carry) if cfg.wm_eval else {}))
+                n_done = max(sum(float(x["done"]) for x in cs), 1.0)
+                rew = np.sum([x["rew_sums"] for x in cs], 0) / n_done
+                stats = {"ep_len": sum(float(x["len_sum"]) for x in cs) / n_done, "done": n_done,
+                         "contact": sum(float(x["terminated"]) for x in cs) / n_done, **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)},
+                         **{k: float(np.mean([x[k] for x in cs])) for k in ("reward", "scale", "avg_len", "term_geom", "nacon", "nonfinite_env")},
+                         "diverged": sum(float(x["diverged"]) for x in cs),
+                         **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}, **{k: float(v) for k, v in ev.items()}}  # fmt: skip
+                train_s = time.time() - t0
+                it, env_steps = int(carry["it"]), float(carry["env_steps"])
+                rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(carry["nonfinite"]), "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s, **stats}
+                logf.write(json.dumps(rec) + "\n")
+                print(f"it {it} | {train_s / 60:.2f} min | {env_steps / 1e6:.1f}M steps | len {stats['ep_len']:.0f} lin {stats['rew_tracking_lin_vel']:.3f} "
+                      f"ang {stats['rew_tracking_ang_vel']:.3f} r {stats['reward']:.4f} s {stats['scale']:.3f} | wm {stats['wm']:.4f} e8 {stats['wm8']:.4f} | "
+                      f"G {stats['G']:.3f} r_im {stats['r']:.4f} surv {stats['surv']:.3f} gn {stats['gn']:.2f} | {cfg.log_every / max(train_s - prev_s, 1e-9):.1f} it/s "
+                      f"{(env_steps - prev_env) / max(train_s - prev_s, 1e-9) / 1e3:.0f}k steps/s"
+                      + (f" | h_err {stats['h_err8'] * 100:.1f}/{stats['h_errK'] * 100:.1f} cm term env {stats['term_env']:.3f} wm {stats['term_wm']:.3f}" if cfg.wm_eval else "")
+                      + (f" | gated wm {stats['wm_gated']:.2f} gn {stats['gn_gated']:.2f}" if stats["wm_gated"] or stats["gn_gated"] else "")
+                      + (f" | diverged {stats['diverged']:.0f}" if stats["diverged"] else ""),
+                      flush=True)  # fmt: skip
+                prev_s, prev_env = train_s, env_steps
+                if train_s - last_ckpt >= 60 * cfg.ckpt_minutes or train_s >= 60 * cfg.minutes:
+                    ckpt_futs.append(save_ckpt(os.path.join(cfg.log_dir, "ckpt", f"{n_ckpt:04d}"), carry["avg"], carry["pi"],
+                              {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "lib_start_s": lib_start_s, "pre_runtime_s": pre_s, "train_s_plus_pre": train_s + pre_s}, executor=ckpt_ex))  # fmt: skip
+                    last_ckpt, n_ckpt = train_s, n_ckpt + 1
+                if train_s >= 60 * cfg.minutes:
+                    break
+        finally:
+            for fut in ckpt_futs:
+                if fut is not None:
+                    fut.result()
+            ckpt_ex.shutdown(wait=True)
     print(f"done: {it} iterations, {env_steps / 1e6:.1f}M env steps, {train_s / 60:.2f} min", flush=True)
     if cfg.eval_n > 0:
         from . import evaluate
