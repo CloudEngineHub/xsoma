@@ -649,23 +649,34 @@ WM_BWD_IN, WM_BWD_OUT = ("S", "Y", "S1", "TAB", "C", "GS1", "GFE"), ("GS", "GY")
 
 
 def c_text(K):
-    """(CUDA C text of xs_tail_fwd, xs_tail_bwd, xs_tail_wm_fwd, xs_tail_wm_bwd, facts for the caller)."""
+    """(CUDA C text of xs_tail_fwd, xs_tail_bwd, xs_tail_wm_fwd, xs_tail_wm_bwd, optional xs_tail_obs_fwd/bwd, facts for the caller)."""
     OPT["rcp"], OPT["sc"] = os.environ.get("XS_TAIL_RCP", "1") == "1", int(os.environ.get("XS_TAIL_SC", "2") or 2)  # generation 9: both on (XS_TAIL_RCP=0 XS_TAIL_SC=0 give the old text)
+    emit_obs = os.environ.get("XS_TAIL_OBS", "0") == "1"
     P = programs(K, "c")
     PW = programs_wm(K, "c")
-    width = dict(S=K.NS, Y=K.NY, A=K.J, AL=K.J, CX=K.NCX, S1=K.NS, FE=K.nF, R=1, DN=1, EX=K.nE, GS1=K.NS, GFE=K.nF, GR=1, GDN=1, GS=K.NS, GY=K.NY, GA=K.J, GAL=K.J)
+    obs_w = 13 + 3 * K.J
+    width = dict(S=K.NS, Y=K.NY, A=K.J, AL=K.J, CX=K.NCX, CXN=K.NCX, S1=K.NS, FE=K.nF, R=1, DN=1, EX=K.nE, GS1=K.NS, GFE=K.nF, GR=1, GDN=1, GS=K.NS, GY=K.NY, GA=K.J, GAL=K.J, OBS=obs_w, GOBS=obs_w)
     assert max(P["nslot"], PW["nslot"], K.nE) * 128 <= 46000, "the shared memory of a thread block"
 
-    def head(name, ins, outs, nsh, nlanes=K.L):
-        sig = ", ".join([f"const float* __restrict__ {a}" for a in ins] + [f"float* __restrict__ {a}" for a in outs] + ["int B"])
+    def head(name, ins, outs, nsh, nlanes=K.L, bf16_args=()):
+        sig = ", ".join(
+            [f"const {'unsigned short' if a in bf16_args else 'float'}* __restrict__ {a}" for a in ins]
+            + [f"{'unsigned short' if a in bf16_args else 'float'}* __restrict__ {a}" for a in outs]
+            + ["int B"]
+        )
         L = [f'extern "C" __global__ void {name}({sig}) {{']
         if nsh > 0:
             L.append(f"  __shared__ float sh[{nsh} * 32];")
         L += ["  const int lane = threadIdx.x >> 5, slot = threadIdx.x & 31;", "  const int row = blockIdx.x * 32 + slot;", "  const bool ok = row < B;"]
-        if os.environ.get("XS_TAIL_ONE", "0") == "1" and name in ("xs_tail_fwd", "xs_tail_bwd"):
+        if os.environ.get("XS_TAIL_ONE", "0") == "1" and name in ("xs_tail_fwd", "xs_tail_bwd", "xs_tail_obs_fwd", "xs_tail_obs_bwd"):
             L[2:4] = [f"  const int lane = blockIdx.x % {nlanes}, slot = threadIdx.x & 31;", f"  const int row = (blockIdx.x / {nlanes}) * 32 + slot;"]
-        L += [f"  const float* p{a} = {a};" if a in ("TAB", "C") else f"  const float* p{a} = {a} + (size_t)row * {width[a]};" for a in ins]
-        return L + [f"  float* q{a} = {a} + (size_t)row * {width[a]};" for a in outs]
+        L += [
+            f"  const {'unsigned short' if a in bf16_args else 'float'}* p{a} = {a};"
+            if a in ("TAB", "C")
+            else f"  const {'unsigned short' if a in bf16_args else 'float'}* p{a} = {a} + (size_t)row * {width[a]};"
+            for a in ins
+        ]
+        return L + [f"  {'unsigned short' if a in bf16_args else 'float'}* q{a} = {a} + (size_t)row * {width[a]};" for a in outs]
 
     def lanes(progs):
         L = ["  if (ok) switch (lane) {"]
@@ -678,9 +689,108 @@ def c_text(K):
     T += head("xs_tail_bwd", BWD_IN, BWD_OUT, P["nslot"]) + lanes(P["bwd_a"]) + ["  __syncthreads();"] + lanes(P["bwd_b"]) + ["}"]
     T += head("xs_tail_wm_fwd", WM_FWD_IN, WM_FWD_OUT, 0, K.L_wm) + lanes(PW["fwd"]) + ["}"]
     T += head("xs_tail_wm_bwd", WM_BWD_IN, WM_BWD_OUT, max(1, PW["nslot"]), K.L_wm) + lanes(PW["bwd_a"]) + ["  __syncthreads();"] + lanes(PW["bwd_b"]) + ["}"]
+    if emit_obs:
+        import re as _re
+
+        obs_clip = float(getattr(K, "obs_clip", 100.0))
+        cl_lit = lit(obs_clip, "c")
+        defq_vals = ", ".join(lit(v, "c") for v in K.default_q)
+        T += [
+            f"__device__ __constant__ float XTK_DEFQ[{K.J}] = {{{defq_vals}}};",
+            "__device__ __forceinline__ float xtk_ld_bf16(const unsigned short* p, int i) { return __uint_as_float(((unsigned int)p[i]) << 16); }",
+            f"__device__ __forceinline__ void xtk_st_bf16(unsigned short* p, int i, float f) {{ const float c = fminf(fmaxf(f, -{cl_lit}), {cl_lit});",
+            "#if __CUDA_ARCH__ >= 800",
+            '  unsigned short r; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(c)); p[i] = r;',
+            "#else",
+            "  unsigned int x = __float_as_uint(c); if ((x & 0x7fffffffu) > 0x7f800000u) { p[i] = (unsigned short)((x >> 31) ? 0xffc0u : 0x7fc0u); return; }",
+            "  x += 0x7fffu + ((x >> 16) & 1u); p[i] = (unsigned short)(x >> 16);",
+            "#endif",
+            "}",
+        ]
+        # Fused forward: append obs[0..obs_w-1] writes inside lanes 0 and 1 right after their S1/FE stores (no extra barrier/sync).
+        fwd_obs = [list(s) for s in P["fwd"]]
+        J, ns = K.J, K.ns
+        fwd_obs[0] += [
+            f"xtk_st_bf16(qOBS, {J + 0}, 0.25f * qFE[10]);",
+            f"xtk_st_bf16(qOBS, {J + 1}, 0.25f * qFE[11]);",
+            f"xtk_st_bf16(qOBS, {J + 2}, 0.25f * qFE[12]);",
+            f"xtk_st_bf16(qOBS, {J + 3}, pCXN[2]);",
+            f"xtk_st_bf16(qOBS, {J + 4}, pCXN[0]);",
+            f"xtk_st_bf16(qOBS, {J + 5}, pCXN[1]);",
+            f"xtk_st_bf16(qOBS, {J + 6}, pCXN[3]);",
+            f"xtk_st_bf16(qOBS, {J + 7}, pCXN[4]);",
+            f"xtk_st_bf16(qOBS, {J + 8 + 2 * J + 0}, qFE[{13 + ns}]);",
+            f"xtk_st_bf16(qOBS, {J + 8 + 2 * J + 1}, qFE[{13 + ns + 1}]);",
+            f"xtk_st_bf16(qOBS, {J + 8 + 2 * J + 2}, qFE[{13 + ns + 2}]);",
+            f"xtk_st_bf16(qOBS, {J + 8 + 2 * J + 3}, pCXN[5]);",
+            f"xtk_st_bf16(qOBS, {J + 8 + 2 * J + 4}, pCXN[6]);",
+        ]
+        fwd_obs[1] += [
+            f"for (int j_ = 0; j_ < {J}; ++j_) {{",
+            "  xtk_st_bf16(qOBS, j_, pA[j_]);",
+            f"  xtk_st_bf16(qOBS, {J + 8} + j_, (qS1[18 + j_] - XTK_DEFQ[j_]) + pCXN[9 + j_]);",
+            f"  xtk_st_bf16(qOBS, {J + 8 + J} + j_, 0.05f * (qS1[{18 + J} + j_] + pCXN[{9 + J} + j_]));",
+            "}",
+        ]
+        T += head("xs_tail_obs_fwd", ("S", "Y", "A", "AL", "CX", "CXN", "TAB", "C"), ("S1", "FE", "R", "DN", "EX", "OBS"), K.nE, bf16_args=("OBS",))
+        T += lanes(fwd_obs) + ["  __syncthreads();", "  if (ok && lane == 0) {"] + ["    " + s for s in P["comb"]] + ["  }", "}"]
+        # Fused backward: fold GOBS into GFE (lane 0 phase A), GA (lane 1 phase A), and GS1[18:] (lane 1 phase B) with ZERO live register bloat.
+        T += [
+            f"__device__ __forceinline__ float xtk_ogs1_q(const float* pGS1, const float* pS1, const float* pCXN, const unsigned short* pGOBS, int j) {{",
+            f"  const float v = (pS1[{18} + j] - XTK_DEFQ[j]) + pCXN[{9} + j];",
+            f"  return pGS1[{18} + j] + ((v > -{cl_lit} && v < {cl_lit}) ? xtk_ld_bf16(pGOBS, {J + 8} + j) : 0.0f);",
+            "}",
+            f"__device__ __forceinline__ float xtk_ogs1_qd(const float* pGS1, const float* pS1, const float* pCXN, const unsigned short* pGOBS, int j) {{",
+            f"  const float v = 0.05f * (pS1[{18 + J} + j] + pCXN[{9 + J} + j]);",
+            f"  return pGS1[{18 + J} + j] + ((v > -{cl_lit} && v < {cl_lit}) ? 0.05f * xtk_ld_bf16(pGOBS, {J + 8 + J} + j) : 0.0f);",
+            "}",
+        ]
+        bwd_a_obs = [list(s) for s in P["bwd_a"]]
+        pre0 = [
+            "const float owb0 = (pS1[3] * pS1[15] + pS1[6] * pS1[16]) + pS1[9] * pS1[17];",
+            "const float owb1 = (pS1[4] * pS1[15] + pS1[7] * pS1[16]) + pS1[10] * pS1[17];",
+            "const float owb2 = (pS1[5] * pS1[15] + pS1[8] * pS1[16]) + pS1[11] * pS1[17];",
+            f"const float ogfe_10 = pGFE[10] + ((0.25f * owb0 > -{cl_lit} && 0.25f * owb0 < {cl_lit}) ? 0.25f * xtk_ld_bf16(pGOBS, {J}) : 0.0f);",
+            f"const float ogfe_11 = pGFE[11] + ((0.25f * owb1 > -{cl_lit} && 0.25f * owb1 < {cl_lit}) ? 0.25f * xtk_ld_bf16(pGOBS, {J + 1}) : 0.0f);",
+            f"const float ogfe_12 = pGFE[12] + ((0.25f * owb2 > -{cl_lit} && 0.25f * owb2 < {cl_lit}) ? 0.25f * xtk_ld_bf16(pGOBS, {J + 2}) : 0.0f);",
+            f"const float ogfe_{13 + ns} = pGFE[{13 + ns}] + ((-pS1[9] > -{cl_lit} && -pS1[9] < {cl_lit}) ? xtk_ld_bf16(pGOBS, {J + 8 + 2 * J}) : 0.0f);",
+            f"const float ogfe_{13 + ns + 1} = pGFE[{13 + ns + 1}] + ((-pS1[10] > -{cl_lit} && -pS1[10] < {cl_lit}) ? xtk_ld_bf16(pGOBS, {J + 8 + 2 * J + 1}) : 0.0f);",
+            f"const float ogfe_{13 + ns + 2} = pGFE[{13 + ns + 2}] + ((-pS1[11] > -{cl_lit} && -pS1[11] < {cl_lit}) ? xtk_ld_bf16(pGOBS, {J + 8 + 2 * J + 2}) : 0.0f);",
+        ]
+        rep_gfe = {f"pGFE[{k}]": f"ogfe_{k}" for k in (10, 11, 12, 13 + ns, 13 + ns + 1, 13 + ns + 2)}
+        pat_gfe = _re.compile(r"pGFE\[(?:" + "|".join(str(k) for k in (10, 11, 12, 13 + ns, 13 + ns + 1, 13 + ns + 2)) + r")\]")
+        bwd_a_obs[0] = pre0 + [pat_gfe.sub(lambda m: rep_gfe[m.group(0)], s) for s in bwd_a_obs[0]]
+        pat_ga = _re.compile(r"^qGA\[(\d+)\] = (.+);$")
+        bwd_a_obs[1] = [
+            pat_ga.sub(
+                lambda m: f"qGA[{m.group(1)}] = ({m.group(2)}) + ((pA[{m.group(1)}] > -{cl_lit} && pA[{m.group(1)}] < {cl_lit}) ? xtk_ld_bf16(pGOBS, {m.group(1)}) : 0.0f);",
+                s,
+            )
+            for s in bwd_a_obs[1]
+        ]
+        bwd_b_obs = [list(s) for s in P["bwd_b"]]
+        pat_gs1 = _re.compile(r"pGS1\[(\d+)\]")
+
+        def _rep_gs1(m):
+            k = int(m.group(1))
+            if 18 <= k < 18 + J:
+                return f"xtk_ogs1_q(pGS1, pS1, pCXN, pGOBS, {k - 18})"
+            if 18 + J <= k < K.NS:
+                return f"xtk_ogs1_qd(pGS1, pS1, pCXN, pGOBS, {k - 18 - J})"
+            return m.group(0)
+
+        bwd_b_obs[1] = [pat_gs1.sub(_rep_gs1, s) for s in bwd_b_obs[1]]
+        T += head(
+            "xs_tail_obs_bwd",
+            ("S", "Y", "S1", "EX", "A", "AL", "CX", "CXN", "TAB", "C", "GS1", "GFE", "GR", "GDN", "GOBS"),
+            ("GS", "GY", "GA", "GAL"),
+            P["nslot"],
+            bf16_args=("GOBS",),
+        )
+        T += lanes(bwd_a_obs) + ["  __syncthreads();"] + lanes(bwd_b_obs) + ["}"]
     facts = dict(lanes=K.L, nE=K.nE, nF=K.nF, NC=K.NC, nslot=P["nslot"], fwd=[len(s) for s in P["fwd"]], comb=len(P["comb"]),
                  bwd_a=[len(s) for s in P["bwd_a"]], bwd_b=[len(s) for s in P["bwd_b"]],
-                 wm_lanes=K.L_wm, wm_fwd=[len(s) for s in PW["fwd"]], wm_bwd_a=[len(s) for s in PW["bwd_a"]], wm_bwd_b=[len(s) for s in PW["bwd_b"]])  # fmt: skip
+                 wm_lanes=K.L_wm, wm_fwd=[len(s) for s in PW["fwd"]], wm_bwd_a=[len(s) for s in PW["bwd_a"]], wm_bwd_b=[len(s) for s in PW["bwd_b"]], obs=emit_obs)  # fmt: skip
     return "\n".join(T) + "\n", facts
 
 

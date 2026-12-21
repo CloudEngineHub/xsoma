@@ -352,7 +352,7 @@ def actor_collect(xs: XSoma):
     def step(carry, key):
         s = carry["env"]
         noisy = (jnp.arange(c.num_envs) * c.det_share) % 1.0 >= c.det_share  # every 1 / det_share-th env acts without noise
-        a = nets.pi_apply(carry["pi"], s.obs) + jnp.where(noisy, c.action_noise, 0.0)[:, None] * jax.random.normal(key, (c.num_envs, xs.J))
+        a = nets.pi_apply(carry["pi"], s.obs) + jnp.where(noisy, xs.action_noise_now(carry["it"]), 0.0)[:, None] * jax.random.normal(key, (c.num_envs, xs.J))
         s1, tr = xs.sim.step(s, a)
         rec, stats = xs.record(s, s1, tr)
         flat = rb.sanitize(rb.flatten(rec))
@@ -497,37 +497,45 @@ def run_awl(cfg, t_launch, lib_start_s=0.0):
     def host_tree(v):  # a packed policy on the host, as the tree that a checkpoint stores
         return jax.tree.unflatten(pi_def, [v[i - n : i].reshape(s) for (s, n), i in zip(pi_spec, np.cumsum([n for _, n in pi_spec]))])
 
+    from . import aot_cache
+
     t_c = time.time()
-    lowered = {"collect": jax.jit(no_world(actor_collect(xs)), donate_argnums=(0,)).lower(cA, world),
-               "unpack": jax.jit(unpack_pi).lower(pi_flat),
-               **{k: jax.jit(f, donate_argnums=(0,)).lower(cW, vec_W, heightsW) for k, f in w_programs(xs, message, unpack_rec, unpack_scale, n_rows, sep).items()},
-               "learn": jax.jit(learner_program(xs, mesh, R, unpack_starts, unpack_rep), donate_argnums=(0, 1, 2)).lower(cL, starts_L, rep_L, heights)}  # fmt: skip
+    specs = [
+        aot_cache.AOTSpec("collect", jax.jit(no_world(actor_collect(xs)), donate_argnums=(0,)), (cA, world), target_devices=[devA]),
+        aot_cache.AOTSpec("unpack", jax.jit(unpack_pi), (pi_flat,), target_devices=[devA]),
+        *[aot_cache.AOTSpec(k, jax.jit(f, donate_argnums=(0,)), (cW, vec_W, heightsW), target_devices=[devW])
+          for k, f in w_programs(xs, message, unpack_rec, unpack_scale, n_rows, sep).items()],
+    ]
     persist = bool(getattr(cfg, "awl_persist", 0)) and sep  # `--awl_persist 1`: see Config
     pipe = bool(getattr(cfg, "awl_pipe", 0)) and sep  # `--awl_pipe 1`: see Config
-    # `--first_calls parc` (TRACK XSLAYOUT): on the README clock the world-model card and the learner card stand idle during the
-    # warm-up collection, and the learners' first call (the recording of its CUDA graph, 60 to 80 ms) sits between the first
-    # message and the first update: the learner then runs about 17 updates behind for the whole run. With the flag both cards
-    # make the first call of every program of theirs during the warm-up, on copies of their states and zero inputs. Every
-    # result is dropped, the training itself is unchanged. Three L40S cards, 4 seeds each: 1.69 -> 1.55 s (best3 with the fits of
-    # XSOMA_14), 1.90 -> 1.78 s (the older best3).
+    dedup_learn = os.environ.get("XSOMA_DEDUP_LEARN", "1") != "0"
     parallel = cfg.first_calls == "parc"
     assert not parallel or (persist and not cfg.prime and not cfg.warm_learn and cfg.physics == "nabla" and not set(devL) & {devA, devW}), \
         "--first_calls parc needs --prime 0 --warm_learn 0 --learn_every 0 --awl_persist 1 --physics nabla and own cards for the learners"
     if persist:
-        # the packed result of a round: live policy | averaged policy | PI_STATS | non-finite count
         learner, pi_L = learner_program(xs, mesh, R, unpack_starts, unpack_rep, full=True), jax.ShapeDtypeStruct((2 * n_pi + len(PI_STATS) + 1,), jnp.float32, sharding=rep_s)
-        # the learners read the message out of the holders (not donated) and write the packed policy into the donated last one
-        lowered["learn"] = jax.jit(lambda cL, sL, rL, h, pi_old: learner(cL, sL, rL, h), donate_argnums=(0, 4), keep_unused=True).lower(cL, starts_L, rep_L, heights, pi_L)
-        keep = lambda holder, new: jnp.copy(new)  # noqa: E731  (the result takes the donated holder's buffer)
-        # ONE result per small program: a program with several results asks the allocator for a table of them at every call
-        lowered["holdS"] = jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=shard_s).lower(starts_L, starts_L)
-        lowered["holdR"] = jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=rep_s).lower(rep_L, rep_L)
-        if pipe:  # two rounds overlap: each of the two program copies keeps its own temporary block, a holder per round keeps the policy
-            lowered["learn2"] = jax.jit(lambda cL, sL, rL, h, pi_old: learner(cL, sL, rL, h), donate_argnums=(0, 4), keep_unused=True).lower(cL, starts_L, rep_L, heights, pi_L)
-            lowered["snap"] = jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=rep_s).lower(pi_L, pi_L)
-    with ThreadPoolExecutor(len(lowered)) as ex:
-        progs = dict(zip(lowered, ex.map(lambda low: low.compile(), lowered.values())))
-    print(f"[xsoma] build {t_c - t_build:.0f} s, compile {time.time() - t_c:.0f} s, start-up {time.time() - t_launch:.0f} s since launch", flush=True)
+        learn_fn = jax.jit(lambda cL, sL, rL, h, pi_old: learner(cL, sL, rL, h), donate_argnums=(0, 4), keep_unused=True)
+        specs.append(aot_cache.AOTSpec("learn", learn_fn, (cL, starts_L, rep_L, heights, pi_L), target_devices=list(devL)))
+        keep = lambda holder, new: jnp.copy(new)  # noqa: E731
+        specs.append(aot_cache.AOTSpec("holdS", jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=shard_s), (starts_L, starts_L), target_devices=list(devL)))
+        specs.append(aot_cache.AOTSpec("holdR", jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=rep_s), (rep_L, rep_L), target_devices=list(devL)))
+        if pipe:
+            if not dedup_learn:
+                specs.append(aot_cache.AOTSpec("learn2", learn_fn, (cL, starts_L, rep_L, heights, pi_L), target_devices=list(devL)))
+            specs.append(aot_cache.AOTSpec("snap", jax.jit(keep, donate_argnums=(0,), keep_unused=True, out_shardings=rep_s), (pi_L, pi_L), target_devices=list(devL)))
+    else:
+        specs.append(aot_cache.AOTSpec("learn", jax.jit(learner_program(xs, mesh, R, unpack_starts, unpack_rep), donate_argnums=(0, 1, 2)), (cL, starts_L, rep_L, heights), target_devices=list(devL)))
+    cache = aot_cache.AOTCache.from_env(xs=xs, cfg=cfg)
+    if cache is not None:
+        progs = dict(zip((sp.name for sp in specs), cache.compile_specs(specs)))
+    else:
+        lowered = {sp.name: sp.fn.lower(*sp.args) for sp in specs}
+        ordered = aot_cache.lpt_sort_lowered(lowered)
+        progs = dict(zip(ordered, aot_cache.compile_all([lowered[k].compile for k in ordered], names=ordered)))
+    if persist and pipe and dedup_learn and "learn2" not in progs:
+        # Clone learn -> independent learn2 executable instance with zero XLA recompile (keeps separate temp buffer block).
+        progs["learn2"] = aot_cache.clone_compiled_executable(progs["learn"], target_devices=list(devL), xs=xs)
+    print(f"[xsoma] build {t_c - t_build:.0f} s, compile {time.time() - t_c:.0f} s, start-up {time.time() - t_launch:.0f} s since launch (workers={aot_cache.compile_workers()}, dedup_learn={int(dedup_learn)})", flush=True)
 
     def collect(cA):  # one actor step: the state, and the record vector copied to the world-model card (ready before the return)
         cA, _ = progs["collect"](cA, world)
@@ -991,8 +999,10 @@ def run(cfg, t_launch, lib_start_s=0.0):
         lowered.update(lite)
     if cfg.wm_eval:
         lowered["wm_eval"] = jax.jit(lambda cr: xs.wm_eval(cr, jax.random.fold_in(cr["key"], 3))).lower(cA)
-    with ThreadPoolExecutor(len(lowered)) as ex:
-        progs = dict(zip(lowered, ex.map(lambda low: low.compile(), lowered.values())))
+    from . import aot_cache
+
+    ordered = aot_cache.lpt_sort_lowered(lowered)
+    progs = dict(zip(ordered, aot_cache.compile_all([lowered[k].compile for k in ordered], names=ordered)))
     progs = {k: wrap[k](v) if k in wrap else v for k, v in progs.items()}
     print(f"[xsoma] build {t_c - t_build:.0f} s, compile {time.time() - t_c:.0f} s, start-up {time.time() - t_launch:.0f} s since launch", flush=True)
 

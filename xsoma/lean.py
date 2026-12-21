@@ -403,17 +403,29 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
     nxi = xi.shape[-1]
     im_body, ii_body = in_mean[:-nxi], in_inv[:-nxi]
     xi_norm = (xi - in_mean[-nxi:]) * in_inv[-nxi:]
+    import os
+
     aux = (ln.table(heights), scale, nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"])
     ns = ln.ns
     lk = bool(getattr(c, "lnk", 0))  # the normalized layers as one own kernel per direction (lnk.py)
+    use_tail_k = c.kin in (4, 5) and not getattr(xs, "tail_stub", False)
+    use_tail_obs = use_tail_k and (os.environ.get("XS_TAIL_OBS", "0") == "1") and (not c.sim2real) and (fast.BF16 == jnp.bfloat16)
+    use_wmin = (os.environ.get("XS_FUSED_WM_IN", "0") == "1") and (fast.BF16 == jnp.bfloat16) and (not getattr(xs, "tail_stub", False))
 
     tail = ln.tail
     tail_fused_td = False
-    if c.kin in (4, 5) and not getattr(xs, "tail_stub", False):  # the tail as one own CUDA kernel per direction (tailk.py, tailgen.py)
+    if use_tail_k:  # the tail as one own CUDA kernel per direction (tailk.py, tailgen.py)
         from . import tailk
 
-        tail, aux = tailk.make(xs), (aux[0], tailk.pack_consts(*aux))
+        tail = tailk.make_obs(xs) if use_tail_obs else tailk.make(xs)
+        aux = (aux[0], tailk.pack_consts(*aux))
         tail_fused_td = True
+    if use_wmin:
+        from . import wmink
+
+        delay_f = delay.astype(F32)
+        def_q_j = jnp.asarray(task.DEFAULT_Q, F32)
+        xi_norm_bf = xi_norm.astype(fast.BF16)
 
     use_prev2 = (c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0)
     a_prev2_0 = start["a_prev2"] if (use_prev2 and "a_prev2" in start) else start["a_last"]
@@ -423,45 +435,74 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
     def step(carry, x):
         if use_gclip:
             carry = gclip_ob(carry, gclip_k)
-        if use_prev2:
-            S, Fe, a_last, a_prev2 = carry
+        if use_tail_obs:
+            if use_prev2:
+                S, Fe, a_last, a_prev2, obs_in = carry
+            else:
+                S, Fe, a_last, obs_in = carry
+                a_prev2 = a_last
+            cx, cxn, tp = x
         else:
-            S, Fe, a_last = carry
-            a_prev2 = a_last
-        if c.sim2real:
-            cx, tp, nw, ng = x
-            w_obs = Fe[:, FW : FW + 3] + nw
-            g_obs = Fe[:, FS + ns :] + ng
+            if use_prev2:
+                S, Fe, a_last, a_prev2 = carry
+            else:
+                S, Fe, a_last = carry
+                a_prev2 = a_last
+            if c.sim2real:
+                cx, tp, nw, ng = x
+                w_obs = Fe[:, FW : FW + 3] + nw
+                g_obs = Fe[:, FS + ns :] + ng
+            else:
+                cx, tp = x
+                w_obs = Fe[:, FW : FW + 3]
+                g_obs = Fe[:, FS + ns :]
+            obs_raw = jnp.concatenate((a_last, 0.25 * w_obs, cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
+                                       (S[:, SQ:SQD] - task.DEFAULT_Q) + cx[:, CNQ : CNQ + J], 0.05 * (S[:, SQD:] + cx[:, CNQD:]),
+                                       g_obs, cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
+            obs_in = jnp.clip(obs_raw, -task.OBS_CLIP, task.OBS_CLIP)
+        a, ins = fast.mlp_apply(pi_bf, obs_in, "elu", 1e-6, out, defer=True, taps=tp, lnk=lk)
+        if use_wmin:
+            x_in = wmink.apply(Fe, S, a, a_last, a_prev2, delay_f, im_body, ii_body, def_q_j, xi_norm_bf, c.delay_max_substeps > 0, ns)
         else:
-            cx, tp = x
-            w_obs = Fe[:, FW : FW + 3]
-            g_obs = Fe[:, FS + ns :]
-        obs = jnp.concatenate((a_last, 0.25 * w_obs, cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
-                               (S[:, SQ:SQD] - task.DEFAULT_Q) + cx[:, CNQ : CNQ + J], 0.05 * (S[:, SQD:] + cx[:, CNQD:]),
-                               g_obs, cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
-        a, ins = fast.mlp_apply(pi_bf, jnp.clip(obs, -task.OBS_CLIP, task.OBS_CLIP), "elu", 1e-6, out, defer=True, taps=tp, lnk=lk)
-        if c.delay_max_substeps > 0:
-            tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
-        else:
-            tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
-        x_body = (jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD]), -1) - im_body) * ii_body
-        x_in = jnp.concatenate((x_body, xi_norm), -1)
+            if c.delay_max_substeps > 0:
+                tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
+            else:
+                tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
+            x_body = (jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD]), -1) - im_body) * ii_body
+            x_in = jnp.concatenate((x_body, xi_norm), -1)
         y, _ = fast.mlp_apply(wm_bf, x_in, "silu", 1e-5, out, lnk=lk, frozen=lk)
-        S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
+        if use_tail_obs:
+            S1, F1, r, d, obs_next = tail(S, y, a, a_last, cx, cxn, aux)
+        else:
+            S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
         if c.track_dense and not tail_fused_td:
             r = r + task.dense_tracking(F1[:, FV : FV + 3], F1[:, FW : FW + 3], cx[:, CC : CC + 3], c.track_dense,
                                         ln.rcfg["tracking_lin_vel"], ln.rcfg["tracking_ang_vel"], scale, xs.sim.curriculum_cfg)  # fmt: skip
         if c.w_action_jerk != 0.0:
             r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
-        next_c = (S1, F1, a, a_last) if use_prev2 else (S1, F1, a)
+        if use_tail_obs:
+            next_c = (S1, F1, a, a_last, obs_next) if use_prev2 else (S1, F1, a, obs_next)
+        else:
+            next_c = (S1, F1, a, a_last) if use_prev2 else (S1, F1, a)
         if use_critic:
             xc = sg(critic_features(S, Fe, a_last, cx[:, CC : CC + 3], cx[:, CCOS : CCOS + 2], cx[:, CSIN : CSIN + 2]))
             return next_c, (r, d, ins, xc)
         return next_c, (r, d, ins)
 
     f0 = ln.features(S0, heights)[0]
-    init = (pack_state(S0), f0, start["a_last"], a_prev2_0) if use_prev2 else (pack_state(S0), f0, start["a_last"])
-    scan_in = (ctx, taps, n_w, n_g) if c.sim2real else (ctx, taps)
+    pS0 = pack_state(S0)
+    if use_tail_obs:
+        cx0 = ctx[0]
+        obs0 = jnp.concatenate((start["a_last"], 0.25 * f0[:, FW : FW + 3], cx0[:, CC + 2 : CC + 3], cx0[:, CC : CC + 2], cx0[:, CCOS : CCOS + 2],
+                                (pS0[:, SQ:SQD] - task.DEFAULT_Q) + cx0[:, CNQ : CNQ + J], 0.05 * (pS0[:, SQD:] + cx0[:, CNQD:]),
+                                f0[:, FS + ns :], cx0[:, CSIN : CSIN + 2]), -1)  # fmt: skip
+        obs0 = jnp.clip(obs0, -task.OBS_CLIP, task.OBS_CLIP).astype(fast.BF16)
+        ctx_next = jnp.concatenate((ctx[1:], ctx[-1:]), 0)
+        init = (pS0, f0, start["a_last"], a_prev2_0, obs0) if use_prev2 else (pS0, f0, start["a_last"], obs0)
+        scan_in = (ctx, ctx_next, taps)
+    else:
+        init = (pS0, f0, start["a_last"], a_prev2_0) if use_prev2 else (pS0, f0, start["a_last"])
+        scan_in = (ctx, taps, n_w, n_g) if c.sim2real else (ctx, taps)
     final_c, scan_out = jax.lax.scan(step, init, scan_in, unroll=c.imag_unroll)
     if use_critic:
         r, d, ins, X_seq = scan_out
@@ -494,6 +535,9 @@ def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, unroll=True, taps=None):
     kern = c.kin == 5  # the kernel tail (integration and view in one kernel per direction, its reward part unused) and the
     #                    fast layer forms (fast.mlp_apply, with the LayerNorm kernels under --lnk 1)
     use_wm_tail = kern and (os.environ.get("XS_TAIL_WM", "1") != "0")
+    use_wmin_fit = kern and (os.environ.get("XS_FUSED_WM_IN", "0") == "1") and (fast.BF16 == jnp.bfloat16) and (not getattr(xs, "tail_stub", False))
+    if use_wmin_fit:
+        from . import wmink
     if kern:
         from . import tailk
 
@@ -511,17 +555,22 @@ def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, unroll=True, taps=None):
         Sp, Fe = carry
         q_tgt, xi = x[0], x[1]
         ins = ()
-        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:SQD], xi), -1)
         if kern:
+            if use_wmin_fit:
+                x_norm = wmink.apply_fit(Fe, Sp, q_tgt, xi, in_mean, in_inv, ns)
+            else:
+                x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:SQD], xi), -1)
+                x_norm = (x_in - in_mean) * in_inv
             if taps is None:
-                y, _ = fast.mlp_apply(wm_net, (x_in - in_mean) * in_inv, "silu", 1e-5, out, lnk=lk)
+                y, _ = fast.mlp_apply(wm_net, x_norm, "silu", 1e-5, out, lnk=lk)
             else:  # --wm_defer 1 (TRACK-XSOMA generation 11): constant weights and biases, taps on the pre-activations
-                y, ins = fast.mlp_apply(wm_net, (x_in - in_mean) * in_inv, "silu", 1e-5, out, defer=True, taps=x[2], lnk=lk)
+                y, ins = fast.mlp_apply(wm_net, x_norm, "silu", 1e-5, out, defer=True, taps=x[2], lnk=lk)
             if use_wm_tail:
                 S1, F1 = tail_wm(Sp, y, aux)
             else:
                 S1, F1, _, _ = tail(Sp, y, za, za, zc, aux)
         else:
+            x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:SQD], xi), -1)
             y = nets.mlp_apply(wm_net, (x_in - in_mean) * in_inv, jax.nn.silu, out_bf16=bf)
             S1, F1 = ln.integ_view(Sp, y, tab, out_std, out_mean)
         return (S1, F1), (S1, ins)
