@@ -13,18 +13,27 @@ import subprocess
 import sys
 
 
-def _gpu_cc():
-    """Return first visible GPU's (major, minor) compute capability via nvidia-smi (index or UUID safe), or (0, 0)."""
+def _gpu_info():
+    """Return first visible GPU's ((major, minor), arch_tag) via nvidia-smi."""
+    import re
+
     try:
         vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
-        cmd = ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]
+        cmd = ["nvidia-smi", "--query-gpu=compute_cap,name", "--format=csv,noheader"]
         if vis:
             cmd[1:1] = ["-i", vis]
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()
-        maj, mn = out[0].strip().split(".")
-        return int(maj), int(mn)
+        line = out[0].strip()
+        cc_s = line.split(",")[0].strip()
+        maj, mn = cc_s.split(".")
+        tag = re.sub(r"[^a-z0-9]+", "_", line.lower()).strip("_") or "unknown"
+        return (int(maj), int(mn)), tag
     except Exception:
-        return (0, 0)
+        return (0, 0), "unknown"
+
+
+def _gpu_cc():
+    return _gpu_info()[0]
 
 # XLA's device description preload hook (native/xmdev.cpp -> native/bin/libxsdev.so, ported from xmimic).
 # bw = L40S bandwidth (optimal for Hopper H100/H200); halfbw/qtrbw = lower bandwidth for aggressive fusion on Ampere/Ada GPUs.
@@ -85,8 +94,9 @@ FORMS = {
     "best3": (_K3, "--layout AWL --learners 1 --pi_batch 512 --horizon 40 --imag_unroll 40 --warmup_steps 8 " + _MULTI),
     "best4": (_K3, "--layout AWL --learners 2 --pi_mean 1 --awl_rounds 2 --pi_batch 256 --horizon 40 --imag_unroll 40 --warmup_steps 20 " + _MULTI),
 }
-# best3r = best3 on the strict README clock (compilation excluded, first runtime calls inside the clock, overlapped via --first_calls parc).
+# best3r/best4r = best3/best4 on the strict README clock (compilation excluded, first runtime calls inside the clock, overlapped via --first_calls parc).
 FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
+FORMS["best4r"] = (FORMS["best4"][0], FORMS["best4"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
 # Hardware-ready sim2real presets (opt-in: full rough terrain s=1.0, 0-30 ms substep delay, speed_limit=1, jerk penalty, 4-ch IMU noise, wider DR).
 FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1] + " --sim2real 1 --close_feet_st 0.05")
 FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1] + " --sim2real 1 --close_feet_st 0.05")
@@ -107,13 +117,32 @@ def form(argv):
 
 def runtime_defaults():
     """Environment variables that JAX reads when it starts, auto-tuned per GPU architecture unless already set."""
-    cc = _gpu_cc()
+    cc, arch_tag = _gpu_info()
     # CPT=8 (2-warp uint4) wins on every tested arch (H100/H200, Blackwell sm_120, Ada, A100, A6000/3090/3080Ti/A5000, 2080 Ti).
     # Hopper (9,0) uses cuBLAS + bw desc; Blackwell (12,x) uses Triton + bw desc; Ampere/Ada use Triton + native desc.
     os.environ.setdefault("XS_LNK_CPT", "8")
+    os.environ.setdefault("XSOMA_GPU_ARCH_TAG", arch_tag)
     if os.environ.get("XSOMA_XLA_DESC") == "auto":
         os.environ["XSOMA_XLA_DESC"] = "bw" if (cc == (9, 0) or cc[0] >= 12) else "none"
     xla_description()
+    # XOmnia v9.19e43c verified 3.00x compile recipe: workers=2 + LPT-first + llvm_par=false (never force_compilation_parallelism=1).
+    if "XSOMA_COMPILE_WORKERS" not in os.environ and "XS_COMPILE_WORKERS" not in os.environ:
+        os.environ["XSOMA_COMPILE_WORKERS"] = "2"
+    os.environ.setdefault("XSOMA_LLVM_PAR", "0")
+    if os.environ.get("XSOMA_LLVM_PAR", "0") != "1":
+        xf_cur = os.environ.get("XLA_FLAGS", "")
+        if "xla_gpu_enable_llvm_module_compilation_parallelism" not in xf_cur:
+            os.environ["XLA_FLAGS"] = (xf_cur + " --xla_gpu_enable_llvm_module_compilation_parallelism=false").strip()
+    # Safe per-GPU-arch persistent autotune & AOT cache dirs; NEVER enable xla_gpu_kernel_cache_file (cross-arch/NVLink poisoning).
+    os.environ["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] = "xla_gpu_per_fusion_autotune_cache_dir"
+    xdg = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    desc_tag = os.environ.get("XSOMA_XLA_DESC_TAG", "")
+    suf = f"_{arch_tag}" + (f"_{desc_tag}" if desc_tag else "")
+    os.environ.setdefault("XLA_AUTOTUNE_CACHE_DIR", os.path.join(xdg, "xsoma", f"autotune{suf}"))
+    os.environ.setdefault("XSOMA_AOT_CACHE_DIR", os.path.join(xdg, "xsoma", f"aot_v1{suf}"))
+    if "xla_gpu_per_fusion_autotune_cache_dir" not in os.environ.get("XLA_FLAGS", ""):
+        os.makedirs(os.environ["XLA_AUTOTUNE_CACHE_DIR"], exist_ok=True)
+        os.environ["XLA_FLAGS"] = (os.environ.get("XLA_FLAGS", "") + f" --xla_gpu_per_fusion_autotune_cache_dir={os.environ['XLA_AUTOTUNE_CACHE_DIR']}").strip()
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
     os.environ.setdefault("JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "false")
 

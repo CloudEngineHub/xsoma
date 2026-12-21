@@ -228,6 +228,7 @@ class Config:
     phys_fuse: int = 0  # thin: 1 = fused backward tree passes, 2 = also fused solver trips (9 instead of 12 launches per trip)
     nabla_mode: str = "analytic"  # NablaEngine heightfield contact rule: analytic (sample points) | native (prisms)
     nabla_cap_points: int = 3  # NablaEngine, mode analytic: sample points per capsule
+    nabla_iters: int = 0  # >0: override Newton iterations for NablaEngine training collection only (0 = default 100)
     physics: str = "mjwarp"  # the physics of collection: mjwarp (MuJoCo Warp, the reference) | nabla (NablaEngine's generated CUDA,
     #                          sim.Sim._init_nabla; its heightfield contact rule differs, so this is another algorithm). The
     #                          evaluation always runs on MuJoCo Warp.
@@ -248,15 +249,46 @@ def widths(s: str):
     return tuple(int(x) for x in s.split(","))
 
 
+def patch_cross_node_jax_cache() -> bool:
+    """Ignore per-node host/PCIe topology in JAX persistent cache keys so identical-GPU SLURM nodes share cache hits.
+
+    Avoids calling jax.process_count() before backend setup (which can initialize PJRT/CUDA early before XLA env flags
+    or device setup); checks multi-host launchers via environment variables instead.
+    """
+    if os.environ.get("XSOMA_CROSS_NODE_CACHE", "1") == "0":
+        return False
+    for env_k in ("JAX_PROCESS_COUNT", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE"):
+        raw = os.environ.get(env_k, "")
+        if raw.isdigit() and int(raw) > 1:
+            return False
+    try:
+        from jax._src import cache_key
+
+        if not getattr(cache_key._hash_accelerator_config, "_xsoma_patched", False):
+            def _hash_devices_only(hash_obj, accelerators, *unused):
+                return cache_key._hash_devices(hash_obj, accelerators)
+
+            _hash_devices_only._xsoma_patched = True
+            cache_key._hash_accelerator_config = _hash_devices_only
+        return True
+    except Exception:
+        return False
+
+
 def set_jax(cache_dir: str = ""):
-    """Global JAX settings: bf16 matrix multiplications, and (if cache_dir is set) a compilation cache on disk that keeps every
-    program and XLA's autotuning results, so that later runs start faster."""
+    """Global JAX settings: bf16 matrix multiplications, cross-node cache key patch, and safe per-arch persistent cache."""
     jax.config.update("jax_default_matmul_precision", "bfloat16")
+    patch_cross_node_jax_cache()
+    # Never enable xla_gpu_kernel_cache_file (cross-arch/NVLink poisoning); keep per-fusion autotune cache only.
+    os.environ["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] = "xla_gpu_per_fusion_autotune_cache_dir"
     if cache_dir:
         if cache_dir == "~/.cache/xsoma/jax" and os.environ.get("JAX_COMPILATION_CACHE_DIR"):
             cache_dir = os.environ["JAX_COMPILATION_CACHE_DIR"]
+        arch = os.environ.get("XSOMA_GPU_ARCH_TAG", "")
         tag = os.environ.get("XSOMA_XLA_DESC_TAG", "")
         cd = os.path.expanduser(cache_dir)
+        if cache_dir == "~/.cache/xsoma/jax" and arch and not cd.rstrip("/").endswith(arch):
+            cd = cd.rstrip("/") + "_" + arch
         if tag and not cd.rstrip("/").endswith(tag):
             cd = cd.rstrip("/") + "_" + tag
         jax.config.update("jax_compilation_cache_dir", cd)
@@ -361,8 +393,10 @@ class XSoma:
         self.cfg = c = cfg
         set_jax(c.jax_cache)
         dr_kw = dict(gain_scale=(0.85, 1.15), friction_range=(0.4, 1.25), mass_scale=(0.88, 1.15)) if c.sim2real else {}
+        sim_iters = c.nabla_iters if (c.physics == "nabla" and c.nabla_iters > 0) else 100
         self.sim = Sim(SimCfg(num_envs=c.num_envs, terrain=c.terrain, terrain_scale=c.terrain_scale, foot=c.foot, preset=c.preset,
                               sole_friction=bool(c.sole_friction), random_start=bool(c.random_start), stagger=bool(c.stagger), seed=42 + c.seed, njmax=c.njmax, nconmax=c.nconmax,
+                              iterations=sim_iters,
                               phys_call=c.phys_call, phys_fuse=c.phys_fuse, physics=c.physics, nabla_mode=c.nabla_mode, nabla_cap_points=c.nabla_cap_points,
                               delay_max_substeps=c.delay_max_substeps, speed_limit=c.speed_limit,
                               track_prev2=(c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0), **dr_kw))  # fmt: skip
@@ -810,8 +844,9 @@ class XSoma:
         return (jnp.copy(carry["ring"]), carry["it"], carry["env_steps"], carry["nonfinite"], pi_vec)
 
     def iter_chunk(self, carry):
-        """log_every full iterations in one compiled program + packed snapshot for pipelined host readout (fuse_iter == 2)."""
-        carry, _ = jax.lax.scan(lambda cr, _: (self.step_iter(cr)[0], None), carry, None, length=self.cfg.log_every)
+        """log_every full iterations in one compiled program + packed snapshot for pipelined host readout (fuse_iter >= 2)."""
+        unroll = 1 if self.cfg.fuse_iter == 2 else (2 if self.cfg.fuse_iter == 3 else 4)
+        carry, _ = jax.lax.scan(lambda cr, _: (self.step_iter(cr)[0], None), carry, None, length=self.cfg.log_every, unroll=unroll)
         return carry, self._pack_snap(carry)
 
     def compile_programs(self, carry):
@@ -819,22 +854,28 @@ class XSoma:
         carry in place, by donation), plus the world-model check, which leaves the carry intact. Lowering (tracing) holds Python's
         GIL, so the programs are lowered one after the other; XLA's compile step releases it, so they compile in parallel threads
         and the start-up waits for the largest program, not for their sum."""
+        from . import aot_cache
+
         wrap = {}
+        specs = []
         if self.cfg.fuse_iter:
             assert self.cfg.ring, "--fuse_iter requires --ring 1"
             env = carry["env"]
             c_nw = {**carry, "env": env._replace(world=None)}
-            lowered = {"warm": jax.jit(no_world(self.warm_chunk), donate_argnums=(0,)).lower(c_nw, env.world)}
+            specs.append(("warm", jax.jit(no_world(self.warm_chunk), donate_argnums=(0,)), (c_nw, env.world)))
             wrap["warm"] = with_world
-            if self.cfg.fuse_iter == 2:
-                lowered["chunk"] = jax.jit(no_world(self.iter_chunk), donate_argnums=(0,)).lower(c_nw, env.world)
+            if self.cfg.fuse_iter >= 2:
+                specs.append(("chunk", jax.jit(no_world(self.iter_chunk), donate_argnums=(0,)), (c_nw, env.world)))
                 wrap["chunk"] = with_world
             else:
-                lowered["step"] = jax.jit(no_world(self.step_iter), donate_argnums=(0,)).lower(c_nw, env.world)
+                specs.append(("step", jax.jit(no_world(self.step_iter), donate_argnums=(0,)), (c_nw, env.world)))
                 wrap["step"] = with_world
-                lowered["snap"] = jax.jit(lambda r, it, es, nf, avg, pi: (jnp.copy(r), it, es, nf,
-                                          jnp.concatenate([x.astype(jnp.float32).ravel() for x in jax.tree.leaves((avg, pi))]))).lower(
-                                          carry["ring"], carry["it"], carry["env_steps"], carry["nonfinite"], carry["avg"], carry["pi"])  # fmt: skip
+                specs.append((
+                    "snap",
+                    jax.jit(lambda r, it, es, nf, avg, pi: (jnp.copy(r), it, es, nf,
+                            jnp.concatenate([x.astype(jnp.float32).ravel() for x in jax.tree.leaves((avg, pi))]))),
+                    (carry["ring"], carry["it"], carry["env_steps"], carry["nonfinite"], carry["avg"], carry["pi"]),
+                ))
         else:
             idle = (("pi_idle", self.pi_idle),) if self.cfg.flat else ()
             if self.cfg.lite:
@@ -844,10 +885,23 @@ class XSoma:
                            "wm": jax.jit(self.wm_iter, donate_argnums=(0,)).lower(carry),
                            "pi": jax.jit(self.pi_iter, donate_argnums=(0,)).lower(carry),
                            **{k: jax.jit(fn, donate_argnums=(0,)).lower(carry) for k, fn in idle}}  # fmt: skip
+            if self.cfg.wm_eval:
+                lowered["wm_eval"] = jax.jit(lambda cr: self.wm_eval(cr, jax.random.fold_in(cr["key"], 3))).lower(carry)
+            ordered = aot_cache.lpt_sort_lowered(lowered)
+            compiled = aot_cache.compile_all([lowered[k].compile for k in ordered], names=ordered)
+            progs = dict(zip(ordered, compiled))
+            return {k: wrap[k](v) if k in wrap else v for k, v in progs.items()}
         if self.cfg.wm_eval:
-            lowered["wm_eval"] = jax.jit(lambda cr: self.wm_eval(cr, jax.random.fold_in(cr["key"], 3))).lower(carry)
-        with ThreadPoolExecutor(len(lowered)) as ex:
-            progs = dict(zip(lowered, ex.map(lambda low: low.compile(), lowered.values())))
+            specs.append(("wm_eval", jax.jit(lambda cr: self.wm_eval(cr, jax.random.fold_in(cr["key"], 3))), (carry,)))
+        cache = aot_cache.AOTCache.from_env(xs=self, cfg=self.cfg)
+        if cache is not None:
+            compiled = cache.compile_specs([aot_cache.AOTSpec(name=k, fn=fn, args=args) for k, fn, args in specs])
+            progs = dict(zip((k for k, _, _ in specs), compiled))
+        else:
+            lowered = {k: fn.lower(*args) for k, fn, args in specs}
+            ordered = aot_cache.lpt_sort_lowered(lowered)
+            compiled = aot_cache.compile_all([lowered[k].compile for k in ordered], names=ordered)
+            progs = dict(zip(ordered, compiled))
         return {k: wrap[k](v) if k in wrap else v for k, v in progs.items()}
 
 
@@ -995,7 +1049,7 @@ def main(argv=None):
             c2, _ = progs["warm"](c2)
             jax.block_until_ready(c2["it"])
             first["warm"] = time.perf_counter() - t_1
-            if cfg.fuse_iter == 2:
+            if cfg.fuse_iter >= 2:
                 t_1 = time.perf_counter()
                 c2, snap_p = progs["chunk"](c2)
                 jax.device_get(snap_p)
@@ -1055,7 +1109,7 @@ def main(argv=None):
         carry, _ = progs["warm"](carry)
 
         def _dispatch_block(cr):
-            if cfg.fuse_iter == 2:
+            if cfg.fuse_iter >= 2:
                 return progs["chunk"](cr)
             for _ in range(cfg.log_every):
                 cr, _ = progs["step"](cr)

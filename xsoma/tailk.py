@@ -98,7 +98,10 @@ def _load(xs):
         lib.xtk_set_source.argtypes = [ctypes.c_char_p]
         lib.xtk_last_error.restype = ctypes.c_char_p
         lib.xtk_set_source(text.encode())
-        for name, sym in (("xs_tail_fwd", lib.XtkTailFwd), ("xs_tail_bwd", lib.XtkTailBwd), ("xs_tail_wm_fwd", lib.XtkTailWmFwd), ("xs_tail_wm_bwd", lib.XtkTailWmBwd)):
+        targets = [("xs_tail_fwd", lib.XtkTailFwd), ("xs_tail_bwd", lib.XtkTailBwd), ("xs_tail_wm_fwd", lib.XtkTailWmFwd), ("xs_tail_wm_bwd", lib.XtkTailWmBwd)]
+        if facts.get("obs"):
+            targets += [("xs_tail_obs_fwd", lib.XtkTailObsFwd), ("xs_tail_obs_bwd", lib.XtkTailObsBwd)]
+        for name, sym in targets:
             if os.environ.get("XS_TAIL_NOCB", "0") == "1":
                 jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(sym), platform="CUDA")
                 MODE = "plain"
@@ -202,3 +205,45 @@ def make_wm(xs):
     core = jax.custom_vjp(lambda S, y, aux: wm_fwd(S, y, *aux))
     core.defvjp(core_fwd, core_bwd)
     return lambda S, y, aux: core(S, y.astype(F32), aux)
+
+
+def obs_fwd(S, y, a, a_last, cx, cxn, tab, C):
+    """(S1, Fe, r, dn, EX, obs_bf16) of the fused tail+obs forward kernel."""
+    B, K, sds = S.shape[0], _K, jax.ShapeDtypeStruct
+    obs_w = 13 + 3 * K.J
+    out = (sds((B, K.NS), F32), sds((B, K.nF), F32), sds((B,), F32), sds((B,), F32), sds((B, K.nE), F32), sds((B, obs_w), jnp.bfloat16))
+    return jax.ffi.ffi_call("xs_tail_obs_fwd", out)(S, y, a, a_last, cx, cxn, tab, C, lanes=np.int32(K.L))
+
+
+def obs_bwd(S, y, S1, EX, a, a_last, cx, cxn, tab, C, gS1, gFe, gr, gdn, gObs):
+    """(dS, dy, da, da_last) of the fused tail+obs backward kernel."""
+    B, K, sds = S.shape[0], _K, jax.ShapeDtypeStruct
+    out = (sds((B, K.NS), F32), sds((B, K.NY), F32), sds((B, K.J), F32), sds((B, K.J), F32))
+    return jax.ffi.ffi_call("xs_tail_obs_bwd", out)(S, y, S1, EX, a, a_last, cx, cxn, tab, C, gS1, gFe, gr, gdn, gObs, lanes=np.int32(K.L))
+
+
+def make_obs(xs):
+    """tail_obs(S, y, a, a_last, cx, cxn, (tab, C)) -> (S1, Fe, r, dn, obs_bf16) with fused obs assembly/clip/bf16."""
+    if not available(xs):
+        raise RuntimeError("XS_TAIL_OBS=1 needs native/bin/libxtk.so on a GPU (bash native/build_xtk.sh): " + why_not())
+    if not _FACTS.get("obs"):
+        raise RuntimeError("XS_TAIL_OBS=1 was not set before tailk loaded; set XS_TAIL_OBS=1 before launching")
+
+    def core_fwd(S, y, a, a_last, cx, cxn, aux):
+        tab, C = aux
+        S1, Fe, r, dn, EX, obs = obs_fwd(S, y, a, a_last, cx, cxn, tab, C)
+        return (S1, Fe, r, dn, obs), (S, y, a, a_last, cx, cxn, aux, S1, EX)
+
+    def core_bwd(res, ct):
+        S, y, a, a_last, cx, cxn, aux, S1, EX = res
+        tab, C = aux
+        g = obs_bwd(S, y, S1, EX, a, a_last, cx, cxn, tab, C, ct[0], ct[1], ct[2], ct[3], ct[4].astype(jnp.bfloat16))
+        return (*g, jnp.zeros_like(cx), jnp.zeros_like(cxn), jax.tree.map(jnp.zeros_like, aux))
+
+    def _obs_p(S, y, a, a_last, cx, cxn, aux):
+        o = obs_fwd(S, y, a, a_last, cx, cxn, *aux)
+        return (*o[:4], o[5])
+
+    core = jax.custom_vjp(_obs_p)
+    core.defvjp(core_fwd, core_bwd)
+    return lambda S, y, a, a_last, cx, cxn, aux: core(S, y.astype(F32), a.astype(F32), a_last.astype(F32), cx, cxn, aux)
