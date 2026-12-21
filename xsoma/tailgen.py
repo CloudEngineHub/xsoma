@@ -242,11 +242,17 @@ def integrate(o, K, S, Y, C):
     v1, w1 = [v[i] + Rdv[i] for i in range(3)], [w[i] + Rdw[i] for i in range(3)]
     qd1 = [qd[j] + dqd[j] for j in range(J)]
     al, be = K.DT * (1 - K.DRIFT_W), K.DT * K.DRIFT_W
-    n = o.sqrt(R[0][0] * R[0][0] + R[1][0] * R[1][0] + 1e-9)
-    cy, sy = R[0][0] / n, R[1][0] / n
     u = [al * v[i] + be * v1[i] for i in range(3)]
-    t = [dp[0] + (cy * u[0] + sy * u[1]), dp[1] + ((-sy) * u[0] + cy * u[1]), dp[2] + u[2]]
-    p1 = [p[0] + (cy * t[0] - sy * t[1]), p[1] + (sy * t[0] + cy * t[1]), p[2] + t[2]]
+    if getattr(K, "strapdown", 0):
+        ru = mtv(R, u)
+        t = [dp[i] + ru[i] for i in range(3)]
+        rt = mv(R, t)
+        p1 = [p[i] + rt[i] for i in range(3)]
+    else:
+        n = o.sqrt(R[0][0] * R[0][0] + R[1][0] * R[1][0] + 1e-9)
+        cy, sy = R[0][0] / n, R[1][0] / n
+        t = [dp[0] + (cy * u[0] + sy * u[1]), dp[1] + ((-sy) * u[0] + cy * u[1]), dp[2] + u[2]]
+        p1 = [p[0] + (cy * t[0] - sy * t[1]), p[1] + (sy * t[0] + cy * t[1]), p[2] + t[2]]
     gth = mtv(R, [al * w[i] + be * w1[i] for i in range(3)])
     x, y, z = (dth[i] + gth[i] for i in range(3))  # rot.so3_exp on components
     th2 = x * x + y * y + z * z
@@ -270,7 +276,11 @@ def stage2(o, K, S1, A, AL, CX, C):
     vb, wb = mtv(R, v), mtv(R, w)
     n = o.sqrt(R[0][0] * R[0][0] + R[1][0] * R[1][0] + 1e-9)
     c, s = R[0][0] / n, R[1][0] / n
-    tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], (-s) * R[0][0] + c * R[1][0], (-s) * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
+    if getattr(K, "strapdown", 0):
+        z0 = o.sg(0.0)
+        tilt = [R[2][0], R[2][1], z0, R[2][2], z0, z0]
+    else:
+        tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], (-s) * R[0][0] + c * R[1][0], (-s) * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
     P, Rs = {1: p}, {1: R}
     for b in K.order:  # kin.Kinematics.forward, the hinge as a a^T + cos (I - a a^T) + sin K
         par = K.parent[b]

@@ -71,7 +71,7 @@ def consts_of(xs) -> tailgen.Consts:
         sole_frame=[int(x) for x in sim.sole_frame], sole_local=[f(x) for x in sim.sole_local], sole_radius=f(sim.sole_radius),
         rcfg={k: float(v) for k, v in dataclasses.asdict(sim.reward_cfg).items()}, term_tau=float(xs.cfg.term_tau),
         track_dense=float(xs.cfg.track_dense), close_feet_st=float(xs.cfg.close_feet_st), cur_init=float(sim.curriculum_cfg.initial), cur_max=float(sim.curriculum_cfg.max),
-        default_q=f(task.DEFAULT_Q), pose_w=f(task.POSE_W))  # fmt: skip
+        strapdown=int(getattr(xs.cfg, "wm_strapdown", 0)), default_q=f(task.DEFAULT_Q), pose_w=f(task.POSE_W))  # fmt: skip
 
 
 def _load(xs):

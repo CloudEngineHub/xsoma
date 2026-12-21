@@ -129,12 +129,15 @@ def build(xs):
     SOLES = _sole_mirror(sim) if sim is not None else _id(xs.n_soles)
     wm_in = cat(_id(1), TILT, V, W, PJ, PJ, SOLES, PJ, XI)
     wm_out = cat(V, W, V, W, PJ, PJ)
-    for p, s in (obs, PJ, wm_in, wm_out):
+    critic_in = cat(_id(1), TILT, V, W, PJ, PJ, PJ, _id(3, [1.0, -1.0, -1.0]), LR, LR)
+    for p, s in (obs, PJ, wm_in, wm_out, critic_in):
         assert np.array_equal(p[p], np.arange(len(p))) and np.array_equal(s[p], s), "a mirror map is not an involution"
+    c_hidden = tuple(int(x) for x in str(getattr(xs.cfg, "critic_hidden", "256,128")).split(","))
     return {
-        "obs": obs, "act": PJ, "wm_in": wm_in, "wm_out": wm_out, "soles": SOLES, "xi": XI,
+        "obs": obs, "act": PJ, "wm_in": wm_in, "wm_out": wm_out, "soles": SOLES, "xi": XI, "critic_in": critic_in,
         "pi": [obs, *(swap(int(x)) for x in xs.cfg.pi_hidden.split(",")), PJ],
         "wm": [wm_in, *(swap(int(x)) for x in xs.cfg.wm_hidden.split(",")), wm_out],
+        "critic": [critic_in, *(swap(h) for h in c_hidden), _id(nets.HLG_ATOMS)],
     }
 
 
@@ -254,18 +257,26 @@ def check(xs, maps):
     # Note: upstream Holosoma G1 XML has a 2.0 mm capsule-radius typo (left_foot2/6=0.010 vs right_foot2/6=0.008), so sole
     # clearances and wm_inputs agree to 2.0e-3 m while the tied world model itself is exact (<1e-4).
     if getattr(c, "wm_sym", 0):
+        sd = bool(getattr(c, "wm_strapdown", 0))
         add("sole clearances", vm.soles, app(v.soles, maps["soles"]), 5e-3)
         xi = f32(rng.normal(size=(N, xs.xi_dim)))
         tgt = f32(task.DEFAULT_Q + 0.2 * rng.normal(size=(N, J)))
-        add("wm_inputs", nets.wm_inputs(Sm, vm.height, vm.soles, jm(tgt), app(xi, maps["xi"])), app(nets.wm_inputs(S, v.height, v.soles, tgt, xi), maps["wm_in"]), 5e-3)
+        add("wm_inputs", nets.wm_inputs(Sm, vm.height, vm.soles, jm(tgt), app(xi, maps["xi"]), strapdown=sd), app(nets.wm_inputs(S, v.height, v.soles, tgt, xi, strapdown=sd), maps["wm_in"]), 5e-3)
         wm0, _ = nets.wm_init(jax.random.PRNGKey(2), xs.wm_in, 12 + 2 * J, tuple(int(x) for x in c.wm_hidden.split(",")), norm=c.wm_norm)
         wm0["net"][-1]["w"] = f32(rng.normal(size=wm0["net"][-1]["w"].shape) * 0.05)
         wm1 = tie_init(wm0["net"], maps["wm"])
         x_wm = f32(rng.normal(size=(N, xs.wm_in)))
         add("wm tied", _mlp32(wm1, app(x_wm, maps["wm_in"]), jax.nn.silu, 1e-5), app(_mlp32(wm1, x_wm, jax.nn.silu, 1e-5), maps["wm_out"]), 1e-3)
+    if getattr(c, "critic", 0) and getattr(c, "critic_sym", 1):
+        c_hidden = tuple(int(x) for x in str(c.critic_hidden).split(","))
+        cr0, _ = nets.critic_init(jax.random.PRNGKey(3), len(maps["critic_in"][0]), hidden=c_hidden, norm="rms")
+        cr0["net"][-1]["w"] = f32(rng.normal(size=cr0["net"][-1]["w"].shape) * 0.05)
+        cr1 = tie_init(cr0["net"], maps["critic"])
+        x_cr = f32(rng.normal(size=(N, len(maps["critic_in"][0]))))
+        add("critic tied", _mlp32(cr1, app(x_cr, maps["critic_in"]), jax.nn.elu, 1e-5), _mlp32(cr1, x_cr, jax.nn.elu, 1e-5), 1e-3)
     bad = [name for name, e, scale, tol in res if tol is not None and not e <= tol * max(1.0, scale)]
     for name, e, scale, _ in res:
         print(f"SYMCHECK {name}: max abs error {e:.3e} (rms of the reference {scale:.3e})", flush=True)
-    print(f"SYMCHECK pi_sym {c.pi_sym} wm_sym {getattr(c, 'wm_sym', 0)}, joints {J} (self-mirrored {int((maps['act'][0] == np.arange(J)).sum())}): "
+    print(f"SYMCHECK pi_sym {c.pi_sym} wm_sym {getattr(c, 'wm_sym', 0)} sd {getattr(c, 'wm_strapdown', 0)} critic {getattr(c, 'critic', 0)}, joints {J} (self-mirrored {int((maps['act'][0] == np.arange(J)).sum())}): "
           + ("SYMCHECK_OK" if not bad else "SYMCHECK_FAIL " + ", ".join(bad)), flush=True)  # fmt: skip
     assert not bad, f"mirror maps failed: {bad}"

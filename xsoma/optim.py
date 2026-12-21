@@ -113,7 +113,15 @@ def clip_by_global_norm(grads, max_norm: float):
     return jax.tree.map(lambda g: g * coef, grads), norm
 
 
-def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, ns_steps: int = 5, ns_polar: int = 0, sym_block: bool = False):
+def _normuon(upd):
+    """NorMuon: equalize per-output-neuron RMS while preserving matrix Frobenius norm (exact for mirror-tied blocks)."""
+    sq = upd * upd
+    rms_col = jnp.sqrt(jnp.mean(sq, axis=-2, keepdims=True) + 1e-12)
+    rms_all = jnp.sqrt(jnp.mean(sq, axis=(-2, -1), keepdims=True) + 1e-12)
+    return upd * (rms_all / rms_col)
+
+
+def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, ns_steps: int = 5, ns_polar: int = 0, sym_block: bool = False, normuon: bool = False, wd: float = 0.0):
     """One MuonAdam step (Adam only where mask is all False), batching same-shape Muon matrices."""
     b1, b2 = betas
     t = state["t"] + 1
@@ -130,7 +138,8 @@ def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, 
             continue
         mm = b1 * s["m"] + (1 - b1) * g
         vv = b2 * s["v"] + (1 - b2) * g * g
-        new_p[i] = p - (lr / bc1) * mm / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
+        p_dec = p * (1.0 - lr * wd) if (wd and p.ndim == 2) else p
+        new_p[i] = p_dec - (lr / bc1) * mm / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
         new_s[i] = {"m": mm, "v": vv}
     for shape, idx in groups.items():
         bufs = [momentum * flat_s[i]["buf"] + (1 - momentum) * flat_g[i] for i in idx]
@@ -139,13 +148,19 @@ def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, 
         if len(idx) == 1 and not use_sym:
             i = idx[0]
             upd = newton_schulz(flat_g[i] + momentum * (bufs[0] - flat_g[i]), steps=ns_steps, polar=ns_polar).astype(jnp.float32)
-            new_p[i] = flat_p[i] - lr * ratio * upd
+            if normuon:
+                upd = _normuon(upd)
+            p_dec = flat_p[i] * (1.0 - lr * wd) if wd else flat_p[i]
+            new_p[i] = p_dec - lr * ratio * upd
             new_s[i] = {"buf": bufs[0]}
         else:
             nest = jnp.stack([flat_g[i] + momentum * (bf - flat_g[i]) for i, bf in zip(idx, bufs)])
             upd = (newton_schulz_sym if use_sym else newton_schulz_batched)(nest, steps=ns_steps, polar=ns_polar).astype(jnp.float32)
+            if normuon:
+                upd = _normuon(upd)
             for k, i in enumerate(idx):
-                new_p[i] = flat_p[i] - lr * ratio * upd[k]
+                p_dec = flat_p[i] * (1.0 - lr * wd) if wd else flat_p[i]
+                new_p[i] = p_dec - lr * ratio * upd[k]
                 new_s[i] = {"buf": bufs[k]}
     new_p = tdef.unflatten(new_p)
     new_s = {"leaves": tdef.unflatten(new_s), "t": t}
