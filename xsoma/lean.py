@@ -79,6 +79,35 @@ def _so3_exp(v):
             [-a * y + b * (x * z), a * x + b * (y * z), 1 + b * (-(x * x) - y * y)]]  # fmt: skip
 
 
+@jax.custom_vjp
+def gclip_ob(carry, k):
+    """Fast O(B) per-rollout cotangent norm clip in imagination (no O(B^2) rank matrix, preserves NaN propagation).
+    Scale = 1-pass Winsorized RMS around the active-rollout power-0.5 mean norm."""
+    return carry
+
+
+def _gclip_ob_bwd(k, g):
+    leaves = jax.tree.leaves(g)
+    n = jnp.sqrt(sum(jnp.square(x.astype(jnp.float32)).reshape(x.shape[0], -1).sum(-1) for x in leaves) + 1e-30)
+    act = (n > 1e-12).astype(F32)
+    cnt = jnp.maximum(act.sum(), 1.0)
+    p05 = jnp.square((jnp.sqrt(n) * act).sum() / cnt)
+    nw = jnp.minimum(n, 4.0 * p05)
+    ref = jnp.sqrt((nw * nw * act).sum() / cnt)
+    ref = jnp.where(jnp.isfinite(ref) & (ref > 0.0), ref, 1.0)
+    s = jnp.minimum(1.0, k * ref / n)
+    s = jnp.where(jnp.all(jnp.isfinite(n)), s, 1.0)
+    return jax.tree.map(lambda x: x * s.reshape((-1,) + (1,) * (x.ndim - 1)).astype(x.dtype), g), jnp.zeros_like(k)
+
+
+gclip_ob.defvjp(lambda carry, k: (carry, k), _gclip_ob_bwd)
+
+
+def critic_features(S, Fe, a_last, cmd, cos_ph, sin_ph):
+    """107-D mirror-equivariant critic input: height, tilt/ori6, v_b, w_b, q-q0, 0.05*qd, a_last, cmd, cos/sin phase."""
+    return jnp.concatenate((Fe[:, :FS], S[:, SQ:SQD] - task.DEFAULT_Q, 0.05 * S[:, SQD:], a_last, cmd, cos_ph, sin_ph), -1)
+
+
 class Lean:
     """Constants of the lean step for one simulator (kinematic levels, the point matrix) and the step's functions."""
 
@@ -86,6 +115,7 @@ class Lean:
         sim, kin = xs.sim, xs.sim.kin
         self.term_tau, self.rcfg = xs.cfg.term_tau, dataclasses.asdict(sim.reward_cfg)
         self.close_feet_st = float(getattr(xs.cfg, "close_feet_st", 0.0))
+        self.strapdown = bool(getattr(xs.cfg, "wm_strapdown", 0))
         self.plane = sim.terrain is None
         if not self.plane:
             self.x0, self.hs = float(sim.x0), float(sim.hs)
@@ -221,8 +251,12 @@ class Lean:
         """The packed features F of a state (components as lists of (batch,) arrays, q (batch, J)) and what the reward and the
         termination read on top of it."""
         vb, wb = _rtx(R, v), _rtx(R, w)
-        c, s = _yaw_cs(R)
-        tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], -s * R[0][0] + c * R[1][0], -s * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
+        if self.strapdown:
+            z0 = jnp.zeros_like(R[2][0])
+            tilt = [R[2][0], R[2][1], z0, R[2][2], z0, z0]
+        else:
+            c, s = _yaw_cs(R)
+            tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], -s * R[0][0] + c * R[1][0], -s * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
         O = self.chain(p, R, q)
         KP, nc = self.KP, self.nc
         hh = self.height(tab, O[:, 0, :KP], O[:, 1, :KP])
@@ -253,10 +287,16 @@ class Lean:
         Rdv, Rdw = _rx(R, dv), _rx(R, dw)
         v1, w1, qd1 = [v[i] + Rdv[i] for i in range(3)], [w[i] + Rdw[i] for i in range(3)], qd + dqd
         al, be = task.DT * (1 - nets.DRIFT_W), task.DT * nets.DRIFT_W
-        cy, sy = _yaw_cs(R)
         u = [al * v[i] + be * v1[i] for i in range(3)]
-        t = [dp[0] + (cy * u[0] + sy * u[1]), dp[1] + (-sy * u[0] + cy * u[1]), dp[2] + u[2]]
-        p1 = [p[0] + (cy * t[0] - sy * t[1]), p[1] + (sy * t[0] + cy * t[1]), p[2] + t[2]]
+        if self.strapdown:
+            ru = _rtx(R, u)
+            t = [dp[i] + ru[i] for i in range(3)]
+            rt = _rx(R, t)
+            p1 = [p[i] + rt[i] for i in range(3)]
+        else:
+            cy, sy = _yaw_cs(R)
+            t = [dp[0] + (cy * u[0] + sy * u[1]), dp[1] + (-sy * u[0] + cy * u[1]), dp[2] + u[2]]
+            p1 = [p[0] + (cy * t[0] - sy * t[1]), p[1] + (sy * t[0] + cy * t[1]), p[2] + t[2]]
         gth = _rtx(R, [al * w[i] + be * w1[i] for i in range(3)])
         E = _so3_exp([dth[i] + gth[i] for i in range(3)])
         R1 = [[R[i][0] * E[0][j] + R[i][1] * E[1][j] + R[i][2] * E[2][j] for j in range(3)] for i in range(3)]
@@ -317,11 +357,14 @@ def get(xs) -> Lean:
     return xs._lean
 
 
-def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
+def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, critic_b=None):
     """fast.imagine with the lean step. Returns the loss and (the statistics, the bf16 inputs of every policy layer at every
-    step). `--imag_remat` has no meaning here: the tail already recomputes itself in the backward pass."""
+    step[, critic rollout tuple]). `--imag_remat` has no meaning here: the tail already recomputes itself in the backward pass."""
     c, B, H, ln = xs.cfg, xs.cfg.pi_batch, xs.cfg.horizon, get(xs)
     assert H <= task.RESAMPLE, "at most one command resample per imagined rollout"
+    use_critic = (critic is not None) and bool(getattr(c, "critic", 0))
+    use_gclip = float(getattr(c, "pi_gclip", 0.0)) > 0.0
+    gclip_k = jnp.float32(getattr(c, "pi_gclip", 0.0))
     out = fast.BF16 if c.mm_bf16 in ("imag", "all") else F32
     S0 = fast.unflatten(start["s_qpos"], start["s_qvel"])
     xi, delay, offset, t0 = start["xi"], start["delay"], start["offset"], start["t"]
@@ -349,6 +392,11 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
     freqs = jnp.where(after, freq2s[kc, env][None], start["freq"][None])
     ph = jax.vmap(task.gait_phase, in_axes=(0, 0, None, 0))(t0[None, :] + jnp.arange(1, H)[:, None], freqs[:-1], offset, cmds[:-1])
     phases = jnp.concatenate((start["phase"][None], ph), 0)
+    if use_critic:
+        after_H = H > kstar
+        cmd_H = jnp.where(after_H[:, None], cmd2s[kc, env], start["cmd"])
+        phase_H = task.gait_phase(t0 + H, freqs[-1], offset, cmds[-1])
+        cph_H, sph_H = jnp.cos(phase_H), jnp.sin(phase_H)
     ctx = jnp.concatenate((cmds, jnp.cos(phases), jnp.sin(phases), task.swing_height(phases), n_q, n_qd), -1)  # (H, B, 9 + 2 J)
     in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
     in_inv = 1.0 / in_std
@@ -373,6 +421,8 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
     wm_bf = [{**l, "w": sg(l["w"]).astype(fast.BF16)} for l in wm["net"]]
 
     def step(carry, x):
+        if use_gclip:
+            carry = gclip_ob(carry, gclip_k)
         if use_prev2:
             S, Fe, a_last, a_prev2 = carry
         else:
@@ -404,16 +454,31 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
         if c.w_action_jerk != 0.0:
             r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
         next_c = (S1, F1, a, a_last) if use_prev2 else (S1, F1, a)
+        if use_critic:
+            xc = sg(critic_features(S, Fe, a_last, cx[:, CC : CC + 3], cx[:, CCOS : CCOS + 2], cx[:, CSIN : CSIN + 2]))
+            return next_c, (r, d, ins, xc)
         return next_c, (r, d, ins)
 
     f0 = ln.features(S0, heights)[0]
     init = (pack_state(S0), f0, start["a_last"], a_prev2_0) if use_prev2 else (pack_state(S0), f0, start["a_last"])
     scan_in = (ctx, taps, n_w, n_g) if c.sim2real else (ctx, taps)
-    _, (r, d, ins) = jax.lax.scan(step, init, scan_in, unroll=c.imag_unroll)
+    final_c, scan_out = jax.lax.scan(step, init, scan_in, unroll=c.imag_unroll)
+    if use_critic:
+        r, d, ins, X_seq = scan_out
+    else:
+        r, d, ins = scan_out
     alive = jnp.cumprod(1 - d, 0)
     alive_before = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
     disc = xs.imag_gam(scale) ** jnp.arange(H, dtype=jnp.float32)[:, None]
     G = task.imag_return(r, d, alive_before, disc, c.pi_term_credit)
+    if use_critic:
+        S_H, F_H, a_H = final_c[0], final_c[1], final_c[2]
+        X_H = critic_features(S_H, F_H, a_H, cmd_H, cph_H, sph_H)
+        v_boot = nets.critic_value(sg(critic), sg(critic_b), X_H, c.critic_v_min, c.critic_v_max)
+        alive_boot = sg(alive[-1]) if c.pi_term_credit == 0 else alive[-1]
+        G = G + jnp.float32(c.critic_w) * (jnp.float32(c.gamma) ** H) * alive_boot * v_boot
+        crit_data = (sg(jnp.concatenate((X_seq, X_H[None]), 0)), sg(r), sg(d))
+        return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins, crit_data)
     return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins)
 
 

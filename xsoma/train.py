@@ -222,7 +222,25 @@ class Config:
     ns_steps: int = 5  # Muon Newton-Schulz iterations (5 = published; 3..4 faster)
     ns_polar: int = 0  # 1: Polar Express optimal per-step coefficients
     wm_huber: float = 0.0  # >0: pseudo-Huber delta in wm_loss (0 = MSE)
+    wm_step_gamma: float = 1.0  # <1: geometric window discount emphasizing near-term WM accuracy (normalized to mean 1)
+    wm_strapdown: int = 0  # 1: SO(3) body-frame world model (singularity-free ori6 & body-frame dp)
     pi_gam: float = 0.0  # >0: start actor discount in imagination, fading linearly back to gamma with the penalty curriculum (0 = gamma)
+    pi_normuon: int = 0  # 1: NorMuon per-output-neuron RMS equalization on policy hidden matrices
+    wm_normuon: int = 0  # 1: NorMuon per-output-neuron RMS equalization on world-model hidden matrices
+    pi_gclip: float = 0.0  # >0: fast O(B) per-rollout cotangent norm clip multiplier in imagination
+    pi_lr_cos: int = 0  # 1: cosine policy LR decay from pi_decay_at over pi_decay_len to pi_lr * pi_lr_end
+    pi_ema_end: float = 0.0  # >0: linearly anneal EMA decay from pi_ema to pi_ema_end over pi_ema_ramp policy updates
+    pi_ema_ramp: int = 0
+    pi_wd: float = 0.0  # >0: decoupled weight decay on policy 2D weight matrices
+    critic: int = 0  # 1: lightweight mirror-invariant HL-Gauss value bootstrap (zero inference cost)
+    critic_hidden: str = "256,128"
+    critic_lr: float = 3e-3
+    critic_lam: float = 0.95
+    critic_w: float = 1.0
+    critic_steps: int = 2
+    critic_sym: int = 1
+    critic_v_min: float = -15.0
+    critic_v_max: float = 50.0
     wm_b2: float = 0.999  # Adam beta2 of the world model's non-Muon leaves (published 0.999)
     phys_call: str = "mjx"  # mjx (reference) | thin (one direct MuJoCo Warp call per policy step, xsoma/thin.py): the same physics
     phys_fuse: int = 0  # thin: 1 = fused backward tree passes, 2 = also fused solver trips (9 instead of 12 launches per trip)
@@ -387,7 +405,7 @@ class XSoma:
         pi = nets.pi_init(ks[1], task.ACTOR_DIM, J, norm=c.pi_norm, hidden=widths(c.pi_hidden))
         if c.pi_sym_until and not (c.pi_sym and c.layout == "1GPU"):  # the multi-card learners pass no iteration: the tie would stay
             raise ValueError("--pi_sym_until needs --pi_sym 1 and --layout 1GPU")
-        if c.pi_sym or c.wm_sym:  # the mirror tie: prove the maps once, then start from tied weights
+        if c.pi_sym or c.wm_sym or (c.critic and c.critic_sym):  # the mirror tie: prove the maps once, then start from tied weights
             from . import sym
 
             if self.sym is None:
@@ -411,6 +429,15 @@ class XSoma:
                  "opt_pi": optim.init(pi, self.pi_mask), "opt_wm": optim.init(wm, self.wm_mask),
                  "key": ks[3], "it": jnp.zeros((), jnp.int32), "env_steps": jnp.zeros((), jnp.float32), "nonfinite": jnp.zeros((), jnp.int32),
                  "wm_ema": jnp.zeros((), jnp.float32), "gn_ema": jnp.zeros((), jnp.float32), "wm_ok": jnp.ones((), bool)}  # fmt: skip
+        if c.critic:
+            self.critic_in = 13 + 3 * J + 7  # 107: height, ori6, v_b, w_b, q-q0, 0.05*qd, a_last, cmd, cos/sin phase
+            critic, critic_b = nets.critic_init(jax.random.fold_in(ks[2], 19), self.critic_in, hidden=widths(c.critic_hidden), norm="rms", v_min=c.critic_v_min, v_max=c.critic_v_max)
+            if c.critic_sym:
+                from . import sym
+
+                critic = {"net": sym.tie_init(critic["net"], self.sym["critic"])}
+            self.critic_mask = jax.tree.map(lambda _: False, critic)
+            carry.update(critic=critic, critic_b=critic_b, opt_v=optim.init(critic, self.critic_mask))
         if c.ring:
             carry["ring"] = jnp.zeros((c.log_every, len(RING_SLOT), RING_W), jnp.float32)
         # make weakly typed scalars strongly typed, so that the carry has the same types going into and coming out of each program
@@ -448,8 +475,9 @@ class XSoma:
         v0 = self.sim.view_state(S0, heights)
         wb, ok = carry["wm_b"], rec["ok"] > 0
         upd = lambda st, x: nets.rn_update(st, x, weights=ok)  # noqa: E731
-        wm_b = {"in_norm": upd(wb["in_norm"], nets.wm_inputs(S0, v0.height, v0.soles, target_q(rec["target"]), rec["xi"])),
-                "out_norm": upd(wb["out_norm"], nets.wm_targets(S0, S1, task.DT)), "inc_norm": upd(wb["inc_norm"], nets.increments(S0, S1))}  # fmt: skip
+        sd = bool(self.cfg.wm_strapdown)
+        wm_b = {"in_norm": upd(wb["in_norm"], nets.wm_inputs(S0, v0.height, v0.soles, target_q(rec["target"]), rec["xi"], strapdown=sd)),
+                "out_norm": upd(wb["out_norm"], nets.wm_targets(S0, S1, task.DT, strapdown=sd)), "inc_norm": upd(wb["inc_norm"], nets.increments(S0, S1, strapdown=sd))}  # fmt: skip
         if self.cfg.wm_sym:
             from . import sym
 
@@ -482,7 +510,7 @@ class XSoma:
         def step(S, x):
             tgt, xi = x
             v = self.sim.view_state(S, heights)
-            S1 = nets.wm_step(wm, wm_b, S, v.height, v.soles, target_q(tgt), xi, task.DT, out_bf16=self.cfg.mm_bf16 == "all")
+            S1 = nets.wm_step(wm, wm_b, S, v.height, v.soles, target_q(tgt), xi, task.DT, out_bf16=self.cfg.mm_bf16 == "all", strapdown=bool(self.cfg.wm_strapdown))
             return S1, S1
 
         _, Ss = jax.lax.scan(step, S, (jnp.swapaxes(targets, 0, 1), jnp.swapaxes(xis, 0, 1)), unroll=unroll)
@@ -498,13 +526,19 @@ class XSoma:
             S_hat, ins = S_hat
         S_true = unflatten(w["s1_qpos"], w["s1_qvel"])
         std = jnp.maximum(nets.rn_std(wm_b["inc_norm"], 1e-4), self.err_floor)
-        en = nets.state_error(S_hat, S_true) / std
+        en = nets.state_error(S_hat, S_true, strapdown=bool(self.cfg.wm_strapdown)) / std
         if self.cfg.wm_huber > 0.0:
             hd = float(self.cfg.wm_huber)
             e = (hd * hd * (jnp.sqrt(1.0 + (en / hd) ** 2) - 1.0)).mean(-1)
         else:
             e = (en ** 2).mean(-1)
-        loss = (e * w["mask"]).sum() / w["mask"].shape[0]
+        wm_w = w["mask"]
+        if self.cfg.wm_step_gamma != 1.0:
+            K = wm_w.shape[1]
+            sw = jnp.asarray(self.cfg.wm_step_gamma, jnp.float32) ** jnp.arange(K, dtype=jnp.float32)
+            sw = sw * (jnp.float32(K) / jnp.maximum(sw.sum(), 1e-6))
+            wm_w = wm_w * sw[None, :]
+        loss = (e * wm_w).sum() / wm_w.shape[0]
         return (loss, e[:, -1]) if taps is None else (loss, (e[:, -1], ins))
 
     def wm_vg(self, wm, wm_b, w, heights):
@@ -529,7 +563,12 @@ class XSoma:
         if c.pi_lr_warm > 0:
             lr = lr * jnp.clip((it - c.wm_only_iters + 1).astype(jnp.float32) / c.pi_lr_warm, 0.0, 1.0)
         if c.pi_lr_end != 1.0:
-            lr = lr * (1.0 + (c.pi_lr_end - 1.0) * jnp.clip((it - c.pi_decay_at).astype(jnp.float32) / max(c.pi_decay_len, 1), 0.0, 1.0))
+            prog = jnp.clip((it - c.pi_decay_at).astype(jnp.float32) / max(c.pi_decay_len, 1), 0.0, 1.0)
+            if c.pi_lr_cos:
+                mult = c.pi_lr_end + 0.5 * (1.0 - c.pi_lr_end) * (1.0 + jnp.cos(jnp.float32(np.pi) * prog))
+            else:
+                mult = 1.0 + (c.pi_lr_end - 1.0) * prog
+            lr = lr * mult
         return lr
 
     def pi_lr_step(self, t):
@@ -560,7 +599,7 @@ class XSoma:
 
             grads = {"net": sym.proj(grads["net"], self.sym["wm"])}
         grads, _ = optim.clip_by_global_norm(grads, 1.0)
-        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, self.wm_lr_now(carry["it"]), betas=(0.9, c.wm_b2), momentum=c.wm_mom, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.wm_sym))
+        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, self.wm_lr_now(carry["it"]), betas=(0.9, c.wm_b2), momentum=c.wm_mom, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.wm_sym), normuon=bool(c.wm_normuon))
         m = w["mask"][:, -1]
         return {**carry, "wm": wm, "opt_wm": opt}, {"wm": loss / c.wm_window, "wm8": (e_last * m).sum() / jnp.maximum(m.sum(), 1)}
 
@@ -663,13 +702,15 @@ class XSoma:
         # statistics: mean return, mean reward per step, and the share of rollouts still alive at the end of the horizon
         return -G.mean(), {"G": G.mean(), "r": (alive_before * r).sum(0).mean() / c.horizon, "surv": alive[-1].mean()}
 
-    def imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights, it=None):
-        """((loss, statistics), gradient) of the policy update: `imagine` with JAX's backward pass, or the fast learner."""
+    def imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights, it=None, critic=None, critic_b=None):
+        """((loss, statistics[, crit_data]), gradient) of the policy update: `imagine` with JAX's backward pass, or the fast learner."""
         if self.cfg.fast:
             from . import fast
 
-            out, g = fast.imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights)
+            out, g = fast.imagine_grad(self, pi, wm, wm_b, start, keys, scale, heights, critic=critic, critic_b=critic_b)
         else:
+            if critic is not None and bool(self.cfg.critic):
+                raise ValueError("--critic 1 currently requires --fast 1 --kin >= 1")
             out, g = jax.value_and_grad(self.imagine, has_aux=True)(pi, wm, wm_b, start, keys, scale, heights)
         if self.cfg.pi_sym:  # the gradient on the mirror-tied set
             from . import sym
@@ -677,6 +718,59 @@ class XSoma:
             gp, n = sym.proj(g, self.sym["pi"]), self.cfg.pi_sym_until
             g = gp if n <= 0 or it is None else jax.tree.map(lambda x, y: jnp.where(it < n, x, y), gp, g)  # tied below iteration n
         return out, g
+
+    def critic_update(self, critic, critic_b, opt_v, crit_data, ok, pmean_fn=None, n_devices: int = 1):
+        """Update the HL-Gauss critic on imagined transitions (X_all, r, d) via GAE(lambda) + cross-entropy."""
+        c = self.cfg
+        X_all, r, d = crit_data
+        xf = X_all.reshape(-1, X_all.shape[-1]).astype(jnp.float32)
+        if pmean_fn is None:
+            norm = nets.rn_update(critic_b["norm"], xf)
+        else:
+            st = critic_b["norm"]
+            n_tot = jnp.float32(xf.shape[0] * n_devices)
+            m = pmean_fn(xf.mean(0))
+            v = pmean_fn(((xf - m) ** 2).mean(0))
+            cnt = st["count"]
+            tot = cnt + n_tot
+            delta = m - st["mean"]
+            mean = st["mean"] + delta * n_tot / tot
+            var = (st["var"] * cnt + v * n_tot + delta**2 * cnt * n_tot / tot) / tot
+            live = (cnt < 2e8) & jnp.all(jnp.isfinite(mean)) & jnp.all(jnp.isfinite(var))
+            norm = {"mean": jnp.where(live, mean, st["mean"]), "var": jnp.where(live, var, st["var"]), "count": jnp.where(live, tot, cnt)}
+        if c.critic_sym:
+            from . import sym
+
+            norm = sym.rn(norm, self.sym["critic_in"])
+        cb_new = {"norm": jax.tree.map(lambda a, b: jnp.where(ok, a, b), norm, critic_b["norm"])}
+        V_all = jax.lax.stop_gradient(nets.critic_value(critic, cb_new, X_all, c.critic_v_min, c.critic_v_max))
+        cont = 1.0 - d
+        delta = r + jnp.float32(c.gamma) * cont * V_all[1:] - V_all[:-1]
+
+        def gae_step(adv, x):
+            del_, co = x
+            adv = del_ + jnp.float32(c.gamma * c.critic_lam) * co * adv
+            return adv, adv
+
+        _, adv = jax.lax.scan(gae_step, jnp.zeros_like(V_all[-1]), (delta, cont), reverse=True)
+        targets = jnp.clip(jax.lax.stop_gradient(adv + V_all[:-1]), c.critic_v_min, c.critic_v_max)
+        Xf, Yf = X_all[:-1].reshape(-1, X_all.shape[-1]), targets.reshape(-1)
+
+        def c_step(st, _):
+            cr, ov = st
+            loss, g = jax.value_and_grad(lambda p: nets.critic_hlg_loss(p, cb_new, Xf, Yf, c.critic_v_min, c.critic_v_max))(cr)
+            if pmean_fn is not None:
+                g = pmean_fn(g)
+            if c.critic_sym:
+                from . import sym
+
+                g = {"net": sym.proj(g["net"], self.sym["critic"])}
+            g, _ = optim.clip_by_global_norm(g, 1.0)
+            cr, ov = optim.step(cr, g, ov, self.critic_mask, c.critic_lr, betas=(0.9, 0.99), ok=ok)
+            return (cr, ov), loss
+
+        (critic_new, opt_v_new), _ = jax.lax.scan(c_step, (critic, opt_v), None, length=max(c.critic_steps, 1))
+        return critic_new, cb_new, opt_v_new
 
     def imag_gam(self, scale):
         """Actor imagination discount: fades --pi_gam linearly back to gamma with the penalty curriculum."""
@@ -687,20 +781,26 @@ class XSoma:
         return c.gamma + jnp.clip((cur.max - scale) / max(cur.max - cur.initial, 1e-6), 0.0, 1.0) * (c.pi_gam - c.gamma)
 
     def ema_decay(self, t):
-        """The decay of the policy average after t accepted policy updates: pi_ema, or with pi_ema_warm = K > 0 the smaller of
-        pi_ema and (1 + t) / (K + t) (a warm-up: the average follows a young policy closely and reaches pi_ema's span later)."""
+        """The decay of the policy average after t accepted policy updates: pi_ema (optionally annealed to pi_ema_end over
+        pi_ema_ramp updates), or with pi_ema_warm = K > 0 capped by (1 + t) / (K + t)."""
         c = self.cfg
+        base = c.pi_ema
+        if c.pi_ema_end > 0.0 and c.pi_ema_ramp > 0:
+            u = jnp.clip(t.astype(jnp.float32) / max(c.pi_ema_ramp, 1), 0.0, 1.0)
+            base = c.pi_ema + (c.pi_ema_end - c.pi_ema) * u
         if c.pi_ema_warm <= 0:
-            return c.pi_ema
+            return base
         tf = t.astype(jnp.float32)
-        return jnp.minimum(c.pi_ema, (1.0 + tf) / (c.pi_ema_warm + tf))
+        return jnp.minimum(base, (1.0 + tf) / (c.pi_ema_warm + tf))
 
     def policy_update(self, carry, start, key):
         """One gradient step of the policy through imagination. The step is skipped when the gradient norm is not finite or
         exceeds `pi_gn_gate` times its running average."""
         c = self.cfg
         env = carry["env"]
-        (_, aux), grads = self.imagine_grad(carry["pi"], carry["wm"], carry["wm_b"], start, jax.random.split(key, c.horizon), env.scale, env.world.heights, it=carry["it"])
+        out, grads = self.imagine_grad(carry["pi"], carry["wm"], carry["wm_b"], start, jax.random.split(key, c.horizon), env.scale, env.world.heights, it=carry["it"],
+                                       critic=carry.get("critic"), critic_b=carry.get("critic_b"))
+        aux = out[1]
         grads, gn = optim.clip_by_global_norm(grads, c.pi_clip)  # gn is the norm before clipping
         finite = jnp.isfinite(gn)
         first = carry["gn_ema"] <= 0
@@ -708,11 +808,15 @@ class XSoma:
         # the average follows accepted steps and grows by 1 % after a skipped one, so that a lasting rise is accepted in the end
         gn_ema = jnp.where(ok, jnp.where(first, gn, 0.98 * carry["gn_ema"] + 0.02 * gn), 1.01 * carry["gn_ema"])
         grads = jax.tree.map(lambda g: jnp.where(ok, g, 0.0), grads)
-        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, self.pi_lr_now(carry["it"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym and c.pi_sym_until == 0))
+        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, self.pi_lr_now(carry["it"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym and c.pi_sym_until == 0), normuon=bool(c.pi_normuon), wd=c.pi_wd)
         # the averaged policy is a copy of the policy at the first policy update, then follows it as an exponential moving average
         avg = optim.ema(carry["avg"], pi, self.ema_decay(opt_pi["t"]), carry["it"] == c.wm_only_iters)
         stats = {**aux, "gn": gn, "gn_gated": (finite & ~ok).astype(jnp.float32)}
-        return {"pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}, stats
+        res = {"pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}
+        if c.critic:
+            cr, cb, ov = self.critic_update(carry["critic"], carry["critic_b"], carry["opt_v"], out[2], ok)
+            res.update(critic=cr, critic_b=cb, opt_v=ov)
+        return res, stats
 
     # ------------------------------------------------------------------ iteration programs
     def collect_iter(self, carry):
@@ -747,7 +851,7 @@ class XSoma:
         """pi_updates policy updates (after wm_only_iters iterations, while the world model is healthy)."""
         c = self.cfg
         key, k_p = jax.random.split(carry["key"])
-        names = ("pi", "opt_pi", "avg", "gn_ema", "nonfinite")
+        names = ("pi", "opt_pi", "avg", "gn_ema", "nonfinite") + (("critic", "critic_b", "opt_v") if c.critic else ())
 
         def one(sub, k):
             k_s, k_u = jax.random.split(k)

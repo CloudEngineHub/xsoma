@@ -135,9 +135,9 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
         ok = finite & (f0 | (c.pi_gn_gate <= 0) | (gn < c.pi_gn_gate * sub["gn_ema"]))
         gn_ema = jnp.where(ok, jnp.where(f0, gn, 0.98 * sub["gn_ema"] + 0.02 * gn), 1.01 * sub["gn_ema"])
         grads = jax.tree.map(lambda x: jnp.where(ok, x, 0.0), grads)
-        pi, opt_pi = optim.step(sub["pi"], grads, sub["opt_pi"], xs.pi_mask, xs.pi_lr_step(sub["opt_pi"]["t"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym))
+        pi, opt_pi = optim.step(sub["pi"], grads, sub["opt_pi"], xs.pi_mask, xs.pi_lr_step(sub["opt_pi"]["t"]), betas=(c.pi_b1, c.pi_b2), momentum=c.pi_mom, ok=ok, ns_steps=c.ns_steps, ns_polar=c.ns_polar, sym_block=bool(c.pi_sym), normuon=bool(c.pi_normuon), wd=c.pi_wd)
         avg = optim.ema(sub["avg"], pi, xs.ema_decay(opt_pi["t"]), first)
-        out = {"pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": sub["nonfinite"] + (~finite).astype(jnp.int32)}
+        out = {**sub, "pi": pi, "opt_pi": opt_pi, "avg": avg, "gn_ema": gn_ema, "nonfinite": sub["nonfinite"] + (~finite).astype(jnp.int32)}
         return out, {"gn": gn, "gn_gated": (finite & ~ok).astype(jnp.float32)}
 
     def ahead_step(sub):
@@ -152,7 +152,10 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
 
         def leaf(p, st, m):
             if m:  # optim.step's Muon leaf with g = buf: buf stays, the update is newton_schulz(buf)
-                return lr * 0.2 * max(p.shape[0], p.shape[1]) ** 0.5 * optim.newton_schulz(st["buf"], steps=c.ns_steps, polar=c.ns_polar).astype(jnp.float32)
+                u = optim.newton_schulz(st["buf"], steps=c.ns_steps, polar=c.ns_polar).astype(jnp.float32)
+                if c.pi_normuon:
+                    u = optim._normuon(u)
+                return lr * 0.2 * max(p.shape[0], p.shape[1]) ** 0.5 * u
             return (lr / bc1) * st["m"] / (jnp.sqrt(st["v"]) / jnp.sqrt(bc2) + 1e-8)
 
         return tdef.unflatten([leaf(p, st, m) for p, st, m in zip(flat_p, flat_s, flat_m)])
@@ -169,19 +172,28 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
         m = unpack_rep(rep)
         key, k_p = jax.random.split(cL["key"])
         k_p = jax.random.fold_in(k_p, jax.lax.axis_index("l"))  # each learner its own observation noise and commands
-        sub0 = {k: cL[k] for k in LEARNER_KEYS}
+        lkeys = LEARNER_KEYS + (("critic", "critic_b", "opt_v") if c.critic else ())
+        sub0 = {k: cL[k] for k in lkeys}
 
         def round_(sub, x):
             st, k = x
+            crit_arg = (sub["critic"], sub["critic_b"]) if c.critic else (None, None)
             if G == 1:
                 pi_at = sub["pi"] if c.pi_mean else ahead(sub, jax.lax.axis_index("l"))  # `--pi_ahead`: learner l looks l steps ahead
-                (_, aux), g = xs.imagine_grad(pi_at, m["wm"], m["wm_b"], unpack_starts(st), jax.random.split(k, c.horizon), m["scale"], heights)
+                out_ig, g = xs.imagine_grad(pi_at, m["wm"], m["wm_b"], unpack_starts(st), jax.random.split(k, c.horizon), m["scale"], heights, critic=crit_arg[0], critic_b=crit_arg[1])
+                aux = out_ig[1]
+                crit_data = out_ig[2] if c.critic else None
                 if c.pi_mean:  # `--pi_mean 1`: ONE update per round from the mean gradient of all learners' rollouts (L x pi_batch)
                     sub, s2 = apply(sub, jax.lax.pmean(g, "l"), m["first"])
+                    if c.critic:
+                        ok_c = jnp.isfinite(s2["gn"]) & (s2["gn_gated"] < 0.5)
+                        cr, cb, ov = xs.critic_update(sub["critic"], sub["critic_b"], sub["opt_v"], crit_data, ok_c, pmean_fn=lambda z: jax.lax.pmean(z, "l"), n_devices=L)
+                        sub = {**sub, "critic": cr, "critic_b": cb, "opt_v": ov}
                     return sub, {**jax.lax.pmean(aux, "l"), **s2}
                 # every learner applies every learner's gradient, in the learners' order
                 gs = jax.lax.all_gather(g, "l")
             else:  # G gradients of pi_batch rollouts each, from the same policy, as one batched imagination (G x pi_batch rollouts)
+                assert not c.critic, "--critic 1 supports --pi_grads 1"
                 stg = jax.tree.map(lambda x: x.reshape((G, c.pi_batch) + x.shape[1:]), unpack_starts(st))
                 kg = jax.random.split(k, G * c.horizon).reshape(G, c.horizon, -1)
                 if getattr(c, "pi_gloop", 0):  # `--pi_gloop 1`: the G gradients as G separate chains of the one program (no vmap, so
@@ -208,6 +220,10 @@ def learner_program(xs: XSoma, mesh: Mesh, rounds: int, unpack_starts, unpack_re
                 s2 = {k: jnp.stack([s[k] for s in s2s]) for k in s2s[0]}
             else:
                 sub, s2 = jax.lax.scan(lambda s, gl: apply(s, gl, m["first"]), sub, gs)
+            if c.critic and G == 1:
+                ok_c = jnp.all(jnp.isfinite(s2["gn"]))
+                cr, cb, ov = xs.critic_update(sub["critic"], sub["critic_b"], sub["opt_v"], crit_data, ok_c, pmean_fn=lambda z: jax.lax.pmean(z, "l"), n_devices=L)
+                sub = {**sub, "critic": cr, "critic_b": cb, "opt_v": ov}
             return sub, {**jax.lax.pmean(aux, "l"), **jax.tree.map(jnp.mean, s2)}
 
         if c.flat:  # the rounds one after the other, no loop around them
@@ -433,8 +449,9 @@ def run_awl(cfg, t_launch, lib_start_s=0.0):
     xs = XSoma(cfg)  # the simulator lives on the default device, GPU 0
     c0 = xs.init(jax.random.PRNGKey(cfg.seed))
     world, scale0 = c0["env"].world, c0["env"].scale
+    lkeys = LEARNER_KEYS + (("critic", "critic_b", "opt_v") if cfg.critic else ())
     ring_L = {"ring": jnp.zeros((cfg.log_every, len(PI_STATS)), jnp.float32), "n": jnp.zeros((), jnp.int32)}
-    cL = {**{k: c0[k] for k in LEARNER_KEYS}, "key": jax.random.fold_in(c0["key"], 7), **ring_L}
+    cL = {**{k: c0[k] for k in lkeys}, "key": jax.random.fold_in(c0["key"], 7), **ring_L}
     if ld:  # a learner on the actor's card: fresh buffers from host copies, so that no donated state shares a buffer with another
         cL = jax.tree.map(np.asarray, cL)
     cL = jax.device_put(cL, rep_s)
@@ -605,7 +622,7 @@ def run_awl(cfg, t_launch, lib_start_s=0.0):
         np.asarray(cL["ring"].addressable_shards[0].data)
         del cA, cW, cL, vW
         c0 = xs.init(jax.random.PRNGKey(cfg.seed))  # the start states again, as above
-        cL = {**{k: c0[k] for k in LEARNER_KEYS}, "key": jax.random.fold_in(c0["key"], 7), **ring_L}
+        cL = {**{k: c0[k] for k in lkeys}, "key": jax.random.fold_in(c0["key"], 7), **ring_L}
         cL = jax.device_put(jax.tree.map(np.asarray, cL) if ld else cL, rep_s)
         cW = jax.device_put({k: c0[k] for k in W_KEYS}, devW)
         cA = {"env": c0["env"]._replace(world=None), "pi": c0["pi"], "key": jax.random.fold_in(c0["key"], 11), "it": c0["it"],
@@ -943,8 +960,9 @@ def run(cfg, t_launch, lib_start_s=0.0):
     t_build = time.time()
     xs = XSoma(cfg)  # the simulator lives on the default device, GPU 0
     cA = xs.init(jax.random.PRNGKey(cfg.seed))  # the actor's state: train.XSoma's carry; its policy is the one the actor acts with
+    lkeys = LEARNER_KEYS + (("critic", "critic_b", "opt_v") if cfg.critic else ())
     ring_L = {"ring": jnp.zeros((cfg.log_every, len(PI_STATS)), jnp.float32), "n": jnp.zeros((), jnp.int32)} if cfg.ring else {}
-    cL = jax.device_put({**{k: cA[k] for k in LEARNER_KEYS}, "key": jax.random.fold_in(cA["key"], 7), **ring_L}, rep_s)
+    cL = jax.device_put({**{k: cA[k] for k in lkeys}, "key": jax.random.fold_in(cA["key"], 7), **ring_L}, rep_s)
     heights = jax.device_put(cA["env"].world.heights, rep_s)
     jax.block_until_ready((cL, heights))  # copied before the actor's first program takes over (donates) the state they come from
     print(f"[xsoma] {cfg.terrain} x{cfg.terrain_scale} {cfg.foot} {cfg.preset}, {cfg.num_envs} envs, world-model input {xs.wm_in}, "

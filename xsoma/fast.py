@@ -275,15 +275,20 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights):
     return -G.mean(), ({"G": G.mean(), "r": (alive_before * r).sum(0).mean() / H, "surv": alive[-1].mean()}, ins)
 
 
-def imagine_grad(xs, pi, wm, wm_b, start, keys, scale, heights):
-    """((loss, statistics), gradient of the policy), as jax.value_and_grad(train.XSoma.imagine, has_aux=True)."""
+def imagine_grad(xs, pi, wm, wm_b, start, keys, scale, heights, critic=None, critic_b=None):
+    """((loss, statistics[, crit_data]), gradient of the policy), as jax.value_and_grad(train.XSoma.imagine, has_aux=True)."""
     c = xs.cfg
     taps = [jnp.zeros((c.horizon, c.pi_batch, layer["b"].shape[0]), BF16) for layer in pi]
-    fn = imagine
     if c.kin:
         from . import lean
 
-        fn = lean.imagine
-    (loss, (aux, ins)), (g, dt) = jax.value_and_grad(partial(fn, xs), argnums=(0, 1), has_aux=True)(pi, taps, wm, wm_b, start, keys, scale, heights)
+        (loss, aux_all), (g, dt) = jax.value_and_grad(partial(lean.imagine, xs), argnums=(0, 1), has_aux=True)(pi, taps, wm, wm_b, start, keys, scale, heights, critic=critic, critic_b=critic_b)
+        grads = [{**gl, **d} for gl, d in zip(g, deferred_grads(aux_all[1], dt))]
+        if critic is not None and bool(getattr(c, "critic", 0)):
+            return (loss, aux_all[0], aux_all[2]), grads
+        return (loss, aux_all[0]), grads
+    if critic is not None and bool(getattr(c, "critic", 0)):
+        raise ValueError("--critic 1 with --fast 1 requires --kin >= 1")
+    (loss, (aux, ins)), (g, dt) = jax.value_and_grad(partial(imagine, xs), argnums=(0, 1), has_aux=True)(pi, taps, wm, wm_b, start, keys, scale, heights)
     grads = [{**gl, **d} for gl, d in zip(g, deferred_grads(ins, dt))]
     return (loss, aux), grads

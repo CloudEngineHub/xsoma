@@ -99,12 +99,18 @@ def rn_std(st, eps: float = 1e-2):
 
 
 # ---------------------------------------------------------------- state features
-def invariant_features(S, h):
+def invariant_features(S, h, strapdown: bool = False):
     """Heading- and position-invariant state: pelvis height over the terrain, tilt (6-d rotation relative to the heading),
-    body-frame velocities, joint positions and velocities."""
+    body-frame velocities, joint positions and velocities. When strapdown=True, uses singularity-free body-frame gravity
+    [R20, R21, 0, R22, 0, 0] (same shape and sagittal mirror sign as 6-d tilt)."""
     p, R, v, w, q, qd = S
     Rt = tr3(R)
-    return jnp.concatenate((h[..., None], mat_to_6d(mm3(tr3(yaw_mat(R)), R)), mv3(Rt, v), mv3(Rt, w), q, qd), -1)
+    if strapdown:
+        z0 = jnp.zeros_like(R[..., 2, 0])
+        ori6 = jnp.stack((R[..., 2, 0], R[..., 2, 1], z0, R[..., 2, 2], z0, z0), -1)
+    else:
+        ori6 = mat_to_6d(mm3(tr3(yaw_mat(R)), R))
+    return jnp.concatenate((h[..., None], ori6, mv3(Rt, v), mv3(Rt, w), q, qd), -1)
 
 
 # ---------------------------------------------------------------- world model
@@ -120,26 +126,28 @@ def wm_init(key, in_dim: int, out_dim: int, hidden, norm="ln"):
     return {"net": layers}, {"in_norm": rn_init(in_dim), "out_norm": rn_init(out_dim), "inc_norm": rn_init(out_dim)}
 
 
-def wm_inputs(S, h, soles, tgt, xi):
+def wm_inputs(S, h, soles, tgt, xi, strapdown: bool = False):
     """The network's input: the invariant state, the sole clearances, the PD error of the target (joint target minus q) and xi."""
-    return jnp.concatenate((invariant_features(S, h), soles, tgt - S[4], xi), -1)
+    return jnp.concatenate((invariant_features(S, h, strapdown=strapdown), soles, tgt - S[4], xi), -1)
 
 
-def _drift(S, v1, w1, qd1, dt):
+def _drift(S, v1, w1, qd1, dt, strapdown: bool = False):
     """The displacement over dt that the velocities alone explain, with weight DRIFT_W on the new velocity: position in the
-    heading frame, rotation vector in the pelvis frame, joint angles."""
+    heading (or body, if strapdown) frame, rotation vector in the pelvis frame, joint angles."""
     p, R, v, w, q, qd = S
     a, b = dt * (1 - DRIFT_W), dt * DRIFT_W
-    return mv3(tr3(yaw_mat(R)), a * v + b * v1), mv3(tr3(R), a * w + b * w1), a * qd + b * qd1
+    Ht = tr3(R) if strapdown else tr3(yaw_mat(R))
+    return mv3(Ht, a * v + b * v1), mv3(tr3(R), a * w + b * w1), a * qd + b * qd1
 
 
-def increments(S, S1):
-    """The change from S to S1 in the robot's own frames: position (heading frame), rotation (rotation vector in the pelvis
-    frame), velocities (pelvis frame), q and qd."""
+def increments(S, S1, strapdown: bool = False):
+    """The change from S to S1 in the robot's own frames: position (heading or body frame), rotation (rotation vector in the
+    pelvis frame), velocities (pelvis frame), q and qd."""
     p, R, v, w, q, qd = S
     p1, R1, v1, w1, q1, qd1 = S1
     Rt = tr3(R)
-    return jnp.concatenate((mv3(tr3(yaw_mat(R)), p1 - p), so3_log(mm3(Rt, R1)), mv3(Rt, v1 - v), mv3(Rt, w1 - w), q1 - q, qd1 - qd), -1)
+    Ht = Rt if strapdown else tr3(yaw_mat(R))
+    return jnp.concatenate((mv3(Ht, p1 - p), so3_log(mm3(Rt, R1)), mv3(Rt, v1 - v), mv3(Rt, w1 - w), q1 - q, qd1 - qd), -1)
 
 
 def _split(d, J):
@@ -147,40 +155,42 @@ def _split(d, J):
     return jnp.split(d, np.cumsum([3, 3, 3, 3, J])[:5], -1)
 
 
-def wm_targets(S, S1, dt):
+def wm_targets(S, S1, dt, strapdown: bool = False):
     """What the network learns to predict: the increments from S to S1, with the drift of the new velocities taken off the
     position, rotation and joint angles."""
     J = S[4].shape[-1]
-    dp, dth, dv, dw, dq, dqd = _split(increments(S, S1), J)
-    gp, gth, gq = _drift(S, S1[2], S1[3], S1[5], dt)
+    dp, dth, dv, dw, dq, dqd = _split(increments(S, S1, strapdown=strapdown), J)
+    gp, gth, gq = _drift(S, S1[2], S1[3], S1[5], dt, strapdown=strapdown)
     return jnp.concatenate((dp - gp, dth - gth, dv, dw, dq - gq, dqd), -1)
 
 
-def wm_integrate(S, d, dt):
+def wm_integrate(S, d, dt, strapdown: bool = False):
     """The next state from the network's output d (in real units): the velocities add their predicted changes, then position,
     rotation and joint angles advance by the drift of the new velocities plus their predicted corrections."""
     p, R, v, w, q, qd = S
     dp, dth, dv, dw, dq, dqd = _split(d, q.shape[-1])
     v1, w1, qd1 = v + mv3(R, dv), w + mv3(R, dw), qd + dqd
-    gp, gth, gq = _drift(S, v1, w1, qd1, dt)
-    return p + mv3(yaw_mat(R), dp + gp), mm3(R, so3_exp(dth + gth)), v1, w1, q + dq + gq, qd1
+    gp, gth, gq = _drift(S, v1, w1, qd1, dt, strapdown=strapdown)
+    H = R if strapdown else yaw_mat(R)
+    return p + mv3(H, dp + gp), mm3(R, so3_exp(dth + gth)), v1, w1, q + dq + gq, qd1
 
 
-def wm_step(params, bufs, S, h, soles, tgt, xi, dt, out_bf16=False):
+def wm_step(params, bufs, S, h, soles, tgt, xi, dt, out_bf16=False, strapdown: bool = False):
     """The next state after dt, from the state S, the pelvis height h over the terrain, the sole clearances, the PD target tgt
     of the joints and the context xi. States are (p, R, v, w, q, qd) with p, v and w in the world frame. The network works on
     normalized inputs and outputs."""
-    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, h, soles, tgt, xi)), jax.nn.silu, out_bf16=out_bf16)
-    return wm_integrate(S, y * rn_std(bufs["out_norm"], 1e-4) + bufs["out_norm"]["mean"], dt)
+    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, h, soles, tgt, xi, strapdown=strapdown)), jax.nn.silu, out_bf16=out_bf16)
+    return wm_integrate(S, y * rn_std(bufs["out_norm"], 1e-4) + bufs["out_norm"]["mean"], dt, strapdown=strapdown)
 
 
-def state_error(S_hat, S):
+def state_error(S_hat, S, strapdown: bool = False):
     """The error of a predicted state S_hat against the true S in the frames of `increments`: position in the true heading
-    frame, rotation as a rotation vector, velocities in the true pelvis frame, q and qd."""
+    (or body, if strapdown) frame, rotation as a rotation vector, velocities in the true pelvis frame, q and qd."""
     p, R, v, w, q, qd = S
     ph, Rh, vh, wh, qh, qdh = S_hat
     Rt = tr3(R)
-    return jnp.concatenate((mv3(tr3(yaw_mat(R)), ph - p), so3_log(mm3(Rt, Rh)), mv3(Rt, vh - v), mv3(Rt, wh - w), qh - q, qdh - qd), -1)
+    Ht = Rt if strapdown else tr3(yaw_mat(R))
+    return jnp.concatenate((mv3(Ht, ph - p), so3_log(mm3(Rt, Rh)), mv3(Rt, vh - v), mv3(Rt, wh - w), qh - q, qdh - qd), -1)
 
 
 # ---------------------------------------------------------------- policy
@@ -200,3 +210,50 @@ def pi_init(key, obs_dim: int, act_dim: int, norm="ln", hidden=(512, 256, 128)):
 def pi_apply(layers, o, out_bf16=False):
     """The policy's raw action for the actor observation `o`: Holosoma's action, before its 0.25 scale and the default pose."""
     return mlp_apply(layers, o, jax.nn.elu, ln_eps=1e-6, out_bf16=out_bf16)
+
+
+# ---------------------------------------------------------------- HL-Gauss critic bootstrap (opt-in, zero inference cost)
+HLG_ATOMS = 51
+HLG_SIGMA_RATIO = 0.75
+
+
+def hl_gauss_support(v_min: float, v_max: float, num_atoms: int = HLG_ATOMS):
+    edges = jnp.linspace(jnp.float32(v_min), jnp.float32(v_max), int(num_atoms) + 1, dtype=jnp.float32)
+    return jnp.float32(0.5) * (edges[:-1] + edges[1:])
+
+
+def hl_gauss_targets(y, v_min: float, v_max: float, num_atoms: int = HLG_ATOMS, sigma_ratio: float = HLG_SIGMA_RATIO):
+    v0, v1, k = jnp.float32(v_min), jnp.float32(v_max), int(num_atoms)
+    sigma = jnp.float32(sigma_ratio) * (v1 - v0) / jnp.float32(k)
+    edges = jnp.linspace(v0, v1, k + 1, dtype=jnp.float32)
+    yc = jnp.clip(jnp.asarray(y, dtype=jnp.float32), v0, v1)
+    inv_s_sqrt2 = jnp.float32(1.0) / (jnp.sqrt(jnp.float32(2.0)) * sigma)
+    cdf = jax.scipy.special.erf((edges - yc[..., None]) * inv_s_sqrt2)
+    z = jnp.maximum(cdf[..., -1] - cdf[..., 0], jnp.float32(1e-12))
+    probs = jnp.maximum((cdf[..., 1:] - cdf[..., :-1]) / z[..., None], jnp.float32(0.0))
+    return probs / jnp.maximum(probs.sum(-1, keepdims=True), jnp.float32(1e-12))
+
+
+def critic_init(key, in_dim: int, hidden=(256, 128), norm="rms", num_atoms: int = HLG_ATOMS, v_min: float = -15.0, v_max: float = 50.0):
+    """Lightweight HL-Gauss value network, zero-initialized to predict E[V] = 0.0."""
+    layers = mlp_init(key, [in_dim, *hidden, int(num_atoms)], layer_norm=True, norm=norm)
+    layers[-1]["w"] = jnp.zeros_like(layers[-1]["w"])
+    p0 = hl_gauss_targets(jnp.float32(0.0), v_min, v_max, num_atoms)
+    layers[-1]["b"] = jnp.log(jnp.maximum(p0, jnp.float32(1e-8)))
+    return {"net": layers}, {"norm": rn_init(in_dim)}
+
+
+def critic_logits(params, bufs, x):
+    return mlp_apply(params["net"], rn_apply(bufs["norm"], x), jax.nn.elu, ln_eps=1e-5)
+
+
+def critic_value(params, bufs, x, v_min: float = -15.0, v_max: float = 50.0, num_atoms: int = HLG_ATOMS):
+    probs = jax.nn.softmax(critic_logits(params, bufs, x).astype(jnp.float32), axis=-1)
+    return jnp.sum(probs * hl_gauss_support(v_min, v_max, num_atoms), axis=-1)
+
+
+def critic_hlg_loss(params, bufs, x, targets, v_min: float = -15.0, v_max: float = 50.0, num_atoms: int = HLG_ATOMS, sigma_ratio: float = HLG_SIGMA_RATIO):
+    logits = critic_logits(params, bufs, x).astype(jnp.float32)
+    probs = jax.lax.stop_gradient(hl_gauss_targets(targets, v_min, v_max, num_atoms, sigma_ratio))
+    logp = jax.nn.log_softmax(logits, axis=-1)
+    return -(probs * logp).sum(-1).mean()
