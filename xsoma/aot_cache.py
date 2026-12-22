@@ -52,7 +52,6 @@ _TRANSIENT_CFG = frozenset({
     "eval_n",
     "eval_scale",
     "eval_sole_friction",
-    "log_every",
     "jax_cache",
 })
 _IGNORED_ENV = frozenset({

@@ -54,6 +54,7 @@ class Config:
     random_start: int = 1  # episode counters start uniform in [0, 1000), so episodes end at different times (as Holosoma's PPO)
     stagger: int = 0  # 1: the episode after a fall times out at a step drawn from U{1..1000} (sim.SimCfg.stagger), so the time-outs
     #                   of the worlds stay spread over the cycle. 0: they come as one wave per 1001 iterations (MEASURED)
+    push_stagger: int = 0  # 1: initialize push_t ~ U[0, push_at) on init and reset (sim.SimCfg.push_stagger)
     # schedule
     minutes: float = 15.0  # training time, start-up excluded
     env_steps: int = 1  # env steps of all envs per iteration
@@ -104,6 +105,8 @@ class Config:
     track_dense: float = 0.0  # ALGO: start weight of task.dense_tracking in the IMAGINED reward (the actor's loss only), it falls to
     #                           zero with the penalty curriculum; form best1: 0.3
     close_feet_st: float = 0.0  # ALGO: straight-through gradient weight for close_feet_xy in imagination (forward reward unchanged)
+    close_feet_bw: float = 0.02  # sigmoid bandwidth (m) for close_feet_xy straight-through gradient
+    close_feet_st_start: float = -1.0  # >=0: linearly ramp ST weight from this at cur_init to close_feet_st at cur_max
     pi_term_credit: float = -1.0  # -1 original, >=0 replace first-death continuation, -2 exact positive-continuation gate
     gamma: float = 0.99  # discount of the imagined return
     action_noise: float = 0.3  # std of the collected actions' Gaussian exploration noise
@@ -420,7 +423,8 @@ class XSoma:
                               iterations=sim_iters,
                               phys_call=c.phys_call, phys_fuse=c.phys_fuse, physics=c.physics, nabla_mode=c.nabla_mode, nabla_cap_points=c.nabla_cap_points,
                               delay_max_substeps=c.delay_max_substeps, speed_limit=c.speed_limit,
-                              track_prev2=(c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0), **dr_kw))  # fmt: skip
+                              track_prev2=(c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0),
+                              push_stagger=c.push_stagger, **dr_kw))  # fmt: skip
         self.J = task.J
         self.sym = None  # the mirror maps of sym.py (--pi_sym 1), built in init
         self.stat_spec = {}  # `--ring 1`: the tree and the shapes of each program's statistics, noted when it is traced

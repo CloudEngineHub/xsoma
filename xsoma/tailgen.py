@@ -354,8 +354,16 @@ def combine(o, K, EX, CX, C):
     close = o.sel(o.lt(o.sel(o.lt(lat, 0.0), -lat, lat), 0.15), 1.0, 0.0)
     st_w = float(getattr(K, "close_feet_st", 0.0))
     if st_w != 0.0:
-        soft_c = o.sigm((0.15 - lat) / 0.02)
-        close = close + st_w * (soft_c - o.sg(soft_c))
+        st0 = float(getattr(K, "close_feet_st_start", -1.0))
+        if st0 >= 0.0:
+            cur_init = float(getattr(K, "cur_init", 0.5))
+            cur_max = float(getattr(K, "cur_max", 1.0))
+            st_eff = st0 + ((st_w - st0) / (cur_max - cur_init)) * (scale - cur_init)
+        else:
+            st_eff = st_w
+        bw = float(getattr(K, "close_feet_bw", 0.02))
+        soft_c = o.sigm((0.15 - lat) / bw)
+        close = close + st_eff * (soft_c - o.sg(soft_c))
     r = (((EX[0] + EX[1]) + (DT * wt["feet_phase"]) * phase) + (DT * wt["close_feet_xy"]) * scale * close) + (DT * wt["feet_ori"]) * scale * (EX[10] + EX[11])
     cmin = EX[12]
     for e in EX[13:]:

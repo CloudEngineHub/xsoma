@@ -115,6 +115,10 @@ class Lean:
         sim, kin = xs.sim, xs.sim.kin
         self.term_tau, self.rcfg = xs.cfg.term_tau, dataclasses.asdict(sim.reward_cfg)
         self.close_feet_st = float(getattr(xs.cfg, "close_feet_st", 0.0))
+        self.close_feet_bw = float(getattr(xs.cfg, "close_feet_bw", 0.02))
+        self.close_feet_st_start = float(getattr(xs.cfg, "close_feet_st_start", -1.0))
+        self.cur_init = float(xs.sim.curriculum_cfg.initial)
+        self.cur_max = float(xs.sim.curriculum_cfg.max)
         self.strapdown = bool(getattr(xs.cfg, "wm_strapdown", 0))
         self.plane = sim.terrain is None
         if not self.plane:
@@ -329,8 +333,12 @@ class Lean:
         lateral = jnp.abs(signed_lat)
         close_term = (lateral < 0.15).astype(F32)
         if self.close_feet_st != 0.0:
-            soft_c = jax.nn.sigmoid((0.15 - signed_lat) / 0.02)
-            close_term = close_term + self.close_feet_st * (soft_c - sg(soft_c))
+            if self.close_feet_st_start >= 0.0:
+                st_eff = self.close_feet_st_start + (self.close_feet_st - self.close_feet_st_start) * (scale - self.cur_init) / (self.cur_max - self.cur_init)
+            else:
+                st_eff = self.close_feet_st
+            soft_c = jax.nn.sigmoid((0.15 - signed_lat) / self.close_feet_bw)
+            close_term = close_term + st_eff * (soft_c - sg(soft_c))
         terms = {
             "tracking_lin_vel": jnp.exp(-(jnp.square(cmd[0] - vb[0]) + jnp.square(cmd[1] - vb[1])) / 0.25),
             "tracking_ang_vel": jnp.exp(-jnp.square(cmd[2] - wb[2]) / 0.25),

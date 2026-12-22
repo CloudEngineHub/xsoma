@@ -81,6 +81,7 @@ class SimCfg:
     gain_scale: tuple[float, float] = task.GAIN_SCALE  # per-episode kp/kd DR range
     friction_range: tuple[float, float] = task.FRICTION  # setup friction DR range
     mass_scale: tuple[float, float] = task.MASS_SCALE  # setup link mass/inertia DR range
+    push_stagger: int = 0  # 1: initialize push_t ~ U[0, push_at) on init and reset so pushes start immediately
 
 
 wp.config.log_level = wp.LOG_WARNING  # no line per loaded MuJoCo Warp kernel
@@ -444,6 +445,10 @@ class Sim:
         s, _ = self.step(s._replace(scale=scale, avg_len=avg_len), jnp.zeros((N, J)))
         if self.cfg.random_start and not self.cfg.stagger:  # episodes then end at different times
             s = s._replace(t=jax.random.randint(k_t, (N,), 0, task.MAX_EPISODE))
+        if self.cfg.push_stagger:
+            u_pt = jax.random.uniform(jax.random.fold_in(key, 11), (N,))
+            pt0 = jnp.minimum((u_pt * s.push_at).astype(jnp.int32), jnp.maximum(s.push_at - 1, 0))
+            s = s._replace(push_t=pt0)
         return s
 
     # ------------------------------------------------------------------ one policy step
@@ -542,12 +547,18 @@ class Sim:
         if self.cfg.stagger:
             drawn = jax.random.randint(jax.random.fold_in(key, 7), (self.N,), 1, task.MAX_EPISODE + 1)
             t_end = jnp.where(done, jnp.where(fell, drawn, task.MAX_EPISODE), s.t_end)
+        if self.cfg.push_stagger:
+            u_pt = jax.random.uniform(jax.random.fold_in(key, 11), (self.N,))
+            pt_new = jnp.minimum((u_pt * push_at).astype(jnp.int32), jnp.maximum(push_at - 1, 0))
+            push_t_new = jnp.where(on2, pt_new, s.push_t)
+        else:
+            push_t_new = jnp.where(on2, 0, s.push_t)
         # the solver's warm start (the previous acceleration) belongs to the old state, so it is cleared too
         d = d.replace(qpos=jnp.where(on, qpos, d.qpos), qvel=jnp.where(on, qvel, d.qvel), qacc_warmstart=jnp.where(on, 0.0, d.qacc_warmstart))
         a_prev2 = None if s.a_prev2 is None else jnp.where(on, 0.0, s.a_prev2)
         return s._replace(data=d, a_last=jnp.where(on, 0.0, s.a_last), a_prev2=a_prev2, kp=jnp.where(on, kp, s.kp), kd=jnp.where(on, kd, s.kd),
                           delay=jnp.where(on2, delay, s.delay), cmd=jnp.where(on, cmd, s.cmd), freq=jnp.where(on2, freq, s.freq),
-                          offset=jnp.where(on, offset, s.offset), t=jnp.where(on2, 0, s.t), t_end=t_end, push_t=jnp.where(on2, 0, s.push_t),
+                          offset=jnp.where(on, offset, s.offset), t=jnp.where(on2, 0, s.t), t_end=t_end, push_t=push_t_new,
                           push_at=jnp.where(on2, push_at, s.push_at), ep_sums=jnp.where(on, 0.0, s.ep_sums))  # fmt: skip
 
     def step(self, s: State, action) -> tuple[State, Transition]:

@@ -14,7 +14,14 @@ starts, and `log.jsonl` records both its clocks. Holosoma compiles inside its tr
 logged training time at its iteration, minus the extra time of the first logged interval, in which the compilation happens
 (about 12 s for FastSAC, 0.3 s for PPO). `tools/make_figures.py` does both (`training_seconds`).
 
-### v2 and matched fine-grid v1 results (NVIDIA H100 80 GB SXM)
+### v4, v3, v2, and matched fine-grid v1 results (NVIDIA H100 80 GB SXM)
+
+- `xsoma_v4_1gpu`, `xsoma_v4_4gpu` (8 seeds each, seeds 10–17): fine-grid time-to-target runs of `--form best1` and
+  `--form best4` evaluated in the untouched MuJoCo Warp evaluator (`xsoma/evaluate.py`).
+- `xsoma_v4_4gpu_15m` (seed 10): full 15-minute run of `--form best4` on the 15-second checkpoint grid (`log.jsonl`
+  subsampled at stride 20, keeping index 0 and the final line, preserving the exact `wall_s - train_s` startup offset).
+- `xsoma_v4_4gpu_readme` (4 seeds, seeds 10–13): strict unprimed README-clock runs of `--form best4r` (`--first_calls parc`).
+- `xsoma_v3_1gpu`, `xsoma_v3_4gpu` (8 seeds each, seeds 10–17): fine-grid time-to-target runs of XSoma v3.
 
 - `xsoma_v2_1gpu` .. `xsoma_v2_4gpu` (4 seeds each): fine-grid time-to-target runs of `--form best1`..`best4` (default primed
   clock with `--track_dense 0.3`), with 100% of saved checkpoints evaluated in the pinned MuJoCo Warp evaluator

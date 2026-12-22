@@ -69,8 +69,16 @@ def xla_description():
 # straight-through close_feet_xy gradient surrogate with unchanged official reward). best2 = 2 GPUs (AL). best3/best4 = 3/4 GPUs
 # (AWL with 1/2 gradient-averaging learners). sim2real1/sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
 # GPU architecture auto-tuning in runtime_defaults() adapts Triton GEMM, CPT, and XLA desc for H100/Ada/3090/A5000/A100.
-_K3 = ("XS_LNK_FAST=1 XS_LNK_RB=1 XS_LNK_VEC=1 XS_WM_UNROLL=1 XTK_FASTMATH=1 "
-       "XS_TAIL_SOLES=2 XS_TAIL_SOLE_BIAS=0 XS_TAIL_WM=1 XS_ELU_BF16=1 XSOMA_XLA_DESC=auto")
+_K4 = ("XS_LNK_FAST=1 XS_LNK_RB=1 XS_LNK_VEC=1 XS_WM_UNROLL=1 XTK_FASTMATH=1 "
+       "XS_TAIL_SOLES=2 XS_TAIL_SOLE_BIAS=0 XS_TAIL_WM=1 XS_ELU_BF16=1 "
+       "XSOMA_AOT_CACHE=1 XSOMA_DEDUP_LEARN=1 XSOMA_CROSS_NODE_CACHE=1 "
+       "XSOMA_COMPILE_WORKERS=2 XSOMA_LLVM_PAR=0 XSOMA_XLA_DESC=auto")
+_V4_MULTI = ("--wm_sym 1 --wm_step_gamma 0.94 --pi_normuon 1 --wm_normuon 1 "
+             "--pi_lr_cos 1 --pi_decay_at 350 --pi_decay_len 700 --pi_lr_end 0.01 "
+             "--pi_ema_end 0.997 --pi_ema_ramp 1200 --pi_wd 5e-4 --push_stagger 0 --pi_term_credit 0.0")
+_V4_1GPU = ("--wm_sym 1 --wm_step_gamma 0.94 --pi_normuon 1 --wm_normuon 1 "
+            "--pi_lr_cos 1 --pi_decay_at 400 --pi_decay_len 1200 --pi_lr_end 0.01 "
+            "--pi_ema_end 0.997 --pi_ema_ramp 1500 --pi_wd 5e-4 --push_stagger 0 --pi_term_credit 0.0")
 _NET = "--pi_muon 1 --num_envs 2048 --wm_norm rms --pi_norm rms --wm_hidden 512,512 --buffer_steps 50 --physics nabla --nabla_cap_points 2 --ns_steps 5 --ns_polar 1"
 _LONG = "--pi_decay_at 280 --pi_decay_len 300 --stagger 1 --lib_start 1"
 _LO2 = ("--log_every 25 --pi_mom 0.7 --pi_ema 0.88 --pi_ema_warm 6 --pi_clip 1.7 --gamma 0.9912 --pi_b1 0.9 --pi_b2 0.9 "
@@ -84,22 +92,25 @@ _TWO = ("--layout AL --pi_updates 1 --fast 1 --ring 1 --flat 1 --kin 5 --lnk 1 -
         + "--pi_mom 0.80 --wm_lr 0.0090 --pi_gam 1.025 --track_dense 0.50 --close_feet_st 0.025 --pi_term_credit 0 --pi_sym 1 --mm_bf16 all "
         + "--wm_defer 1 --pi_decay_at 600 --pi_decay_len 600 --stagger 1 --lib_start 1")
 FORMS = {
-    "best1": (_K3, "--layout 1GPU --fast 1 --ring 1 --flat 1 --fuse_iter 2 --kin 5 --lnk 1 --pi_updates 1 "
+    "best1": (_K4, "--layout 1GPU --fast 1 --ring 1 --flat 1 --fuse_iter 2 --kin 5 --lnk 1 --pi_updates 1 "
               + "--pi_batch 768 --wm_batches 2 --wm_batch 1024 --horizon 38 --imag_unroll 38 --pi_gam 1.025 " + _NET + " --wm_sym 1"
               + " --warmup_steps 8 --wm_only_iters 8 --pi_ema 0.90 --pi_ema_warm 5 --wm_mom 0.85 --wm_window 6 --wm_huber 2.5 "
               + "--wm_lr 9.0e-3 --wm_lr_end 0.15 --wm_decay_at 50 --wm_decay_len 60 --pi_mom 0.80 --pi_b2 0.90 --wm_b2 0.99 "
               + "--pi_clip 1.7 --gamma 0.9912 --pi_lr 1.15e-2 --pi_lr_end 0.12 --pi_lr_warm 4 --track_dense 0.50 --close_feet_st 0.025 "
-              + "--pi_term_credit 0 --mm_bf16 all --prime 20 --wm_defer 1 --pi_sym 1 --pi_sym_until 400 --action_noise 0.2702 --cmd_fresh 0.4011 " + _LONG),
-    "best2": (_K3, _TWO),
-    "best3": (_K3, "--layout AWL --learners 1 --pi_batch 512 --horizon 40 --imag_unroll 40 --warmup_steps 8 " + _MULTI),
-    "best4": (_K3, "--layout AWL --learners 2 --pi_mean 1 --awl_rounds 2 --pi_batch 256 --horizon 40 --imag_unroll 40 --warmup_steps 20 " + _MULTI),
+              + "--pi_term_credit 0 --mm_bf16 all --prime 20 --wm_defer 1 --pi_sym 1 --pi_sym_until 400 --action_noise 0.2702 --cmd_fresh 0.4011 " + _LONG + " " + _V4_1GPU),
+    "best2": (_K4, _TWO + " " + _V4_MULTI),
+    "best3": (_K4, "--layout AWL --learners 1 --pi_batch 512 --horizon 40 --imag_unroll 40 --warmup_steps 8 " + _MULTI + " " + _V4_MULTI),
+    "best4": (_K4, "--layout AWL --learners 2 --pi_mean 1 --awl_rounds 2 --pi_batch 256 --horizon 40 --imag_unroll 40 --warmup_steps 20 " + _MULTI + " " + _V4_MULTI),
 }
 # best3r/best4r = best3/best4 on the strict README clock (compilation excluded, first runtime calls inside the clock, overlapped via --first_calls parc).
 FORMS["best3r"] = (FORMS["best3"][0], FORMS["best3"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
 FORMS["best4r"] = (FORMS["best4"][0], FORMS["best4"][1] + " --warmup_steps 32 --lib_start 0 --prime 0 --warm_learn 0 --first_calls parc")
+# Full-return presets: kernel-consistent narrow-bandwidth ramped close_feet_xy surrogate (eliminates close_feet_xy violations).
+FORMS["fullret1"] = (FORMS["best1"][0], FORMS["best1"][1] + " --close_feet_st 1.00 --close_feet_st_start 0.025 --close_feet_bw 0.008 --push_stagger 1 --pi_term_credit 1.0")
+FORMS["fullret4"] = (FORMS["best4"][0], FORMS["best4"][1] + " --close_feet_st 1.00 --close_feet_st_start 0.025 --close_feet_bw 0.008 --push_stagger 1 --pi_term_credit 1.0")
 # Hardware-ready sim2real presets (opt-in: full rough terrain s=1.0, 0-30 ms substep delay, speed_limit=1, jerk penalty, 4-ch IMU noise, wider DR).
-FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1] + " --sim2real 1 --close_feet_st 0.05")
-FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1] + " --sim2real 1 --close_feet_st 0.05")
+FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1] + " --sim2real 1 --close_feet_st 0.25 --close_feet_bw 0.008 --push_stagger 1 --pi_term_credit 1.0")
+FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1] + " --sim2real 1 --close_feet_st 0.25 --close_feet_bw 0.008 --push_stagger 1 --pi_term_credit 1.0")
 
 
 def form(argv):
